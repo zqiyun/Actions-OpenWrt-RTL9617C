@@ -352,48 +352,6 @@ if [ "$ADD_HONK" = "true" ]; then
     exit 1
   fi
 
-  # 工具链被抢占的修正（run 48974727052 实测）：
-  # OpenWrt 的 feeds/packages/lang/rust 会把 host rustc 1.96.1 装进
-  # staging_dir/host/bin，而 make 给 recipe 的 PATH 把 staging_dir/host/bin
-  # 排在 $HOME/.cargo/bin 之前。于是 diy-part1 里 rustup 装的 1.100.0 形同
-  # 摆设，honk 的 aya 0.16 直接拒绝：
-  #   error: rustc 1.96.1 is not supported ... aya@0.16.0 requires rustc 1.98.0
-  # 修法：在 Build/Compile 里显式前置 $HOME/.cargo/bin，并用 RUSTUP_TOOLCHAIN
-  # 钉住主工具链。build.rs 里 `cargo +<nightly>` 的 +channel 优先级高于该
-  # 环境变量，eBPF 对象仍走 crates/honk-ebpf 锁定的 nightly，不受影响。
-  if ! grep -q 'HONK_RUST_TOOLCHAIN' "$HONK_FEED/honk/Makefile"; then
-    python3 - "$HONK_FEED/honk/Makefile" "${TC_MAIN:-1.100.0}" <<'PATCH_HONK_TC'
-import io, sys
-
-path, tc = sys.argv[1], sys.argv[2]
-src = io.open(path, encoding='utf-8').read()
-
-src = src.replace(
-    'HONK_SRC:=$(PKG_DIR)/src',
-    'HONK_SRC:=$(PKG_DIR)/src\n'
-    '\n'
-    '# honk 必须用 rustup 装的主工具链（见 diy-part1.sh），\n'
-    '# 否则会被 OpenWrt 自带的 host rustc 抢占。\n'
-    'HONK_RUST_TOOLCHAIN:=%s' % tc,
-    1)
-
-src = src.replace(
-    '\tsh "$(PKG_DIR)/build.sh"',
-    '\tPATH="$$HOME/.cargo/bin:$$PATH" \\\n'
-    '\tCARGO_HOME="$$HOME/.cargo" \\\n'
-    '\tRUSTUP_HOME="$$HOME/.rustup" \\\n'
-    '\tRUSTUP_TOOLCHAIN="$(HONK_RUST_TOOLCHAIN)" \\\n'
-    '\tsh "$(PKG_DIR)/build.sh"',
-    1)
-
-io.open(path, 'w', encoding='utf-8').write(src)
-PATCH_HONK_TC
-  fi
-  if ! grep -q 'RUSTUP_TOOLCHAIN="$(HONK_RUST_TOOLCHAIN)"' "$HONK_FEED/honk/Makefile"; then
-    echo "::error::honk Makefile 的工具链前置补丁没打上（Build/Compile 结构变了？）"
-    exit 1
-  fi
-
   if ! grep -q 'src-link daeuniverse ' feeds.conf.default; then
     echo "src-link daeuniverse $HONK_FEED" >> feeds.conf.default
     echo "✅ 已追加 honk feed: daeuniverse ($HONK_FEED)"
@@ -405,6 +363,57 @@ PATCH_HONK_TC
   TC_MAIN="$(tc_of "$HONK_FEED/honk/src/rust-toolchain.toml")"
   TC_EBPF="$(tc_of "$HONK_FEED/honk/src/crates/honk-ebpf/rust-toolchain.toml")"
   echo "   honk 工具链: main=${TC_MAIN:-<默认>} ebpf=${TC_EBPF:-<未读到>}"
+
+  # 工具链被抢占的修正（run 48974727052 实测暴露）：
+  # OpenWrt 的 feeds/packages/lang/rust 会把 host rustc 1.96.1 装进
+  # staging_dir/host/bin，而 make 给 recipe 的 PATH 把该目录排在前头，于是
+  # rustup 装的 1.100.0 形同摆设，honk 的 aya 0.16 直接拒绝：
+  #   error: rustc 1.96.1 is not supported ... aya@0.16.0 requires rustc 1.98.0
+  #
+  # 补丁位置很关键：不能写在 honk/Makefile 的 Build/Compile 里。OpenWrt 的
+  # package.mk 会让 recipe 走两次展开，$$HOME 第一次变 $HOME、第二次把 $H
+  # 当变量吃掉，实测生成 PATH="OME/.cargo/bin:ATH"，连 sh 都找不到
+  # （run 48983654649: bash: sh: command not found / Error 127）。
+  # 所以改在 build.sh 里设：它只经 shell 一层，$HOME 正常展开。
+  #
+  # RUSTUP_TOOLCHAIN 只影响主程序；build.rs 编 eBPF 用的是 `cargo +<nightly>`，
+  # 命令行 +toolchain 的优先级高于该环境变量，eBPF 仍走 nightly + rust-src。
+  if ! grep -q 'honk-diy-rust-path' "$HONK_FEED/honk/build.sh"; then
+    python3 - "$HONK_FEED/honk/build.sh" "${TC_MAIN:-1.100.0}" <<'PATCH_HONK_RUST'
+import io, sys
+
+path, tc = sys.argv[1], sys.argv[2]
+src = io.open(path, encoding='utf-8').read()
+
+anchor = 'set -eu\n'
+inject = (
+    'set -eu\n'
+    '\n'
+    '# honk-diy-rust-path: OpenWrt 的 host rustc 在 staging_dir/host/bin，\n'
+    '# 排在 PATH 前面会遮蔽 rustup 装的主工具链，这里前置之。\n'
+    'HONK_HOME="${HOME:-/home/runner}"\n'
+    'PATH="${HONK_HOME}/.cargo/bin:${PATH}"\n'
+    'export PATH\n'
+    'CARGO_HOME="${HONK_HOME}/.cargo"\n'
+    'export CARGO_HOME\n'
+    'RUSTUP_HOME="${HONK_HOME}/.rustup"\n'
+    'export RUSTUP_HOME\n'
+    'RUSTUP_TOOLCHAIN="%s"\n'
+    'export RUSTUP_TOOLCHAIN\n'
+    'echo "honk: rustc=$(command -v rustc) ($(rustc --version 2>&1 | head -1))"\n'
+) % tc
+
+if anchor not in src:
+    sys.exit('build.sh 里找不到 "set -eu" 锚点，无法注入工具链环境')
+
+src = src.replace(anchor, inject, 1)
+io.open(path, 'w', encoding='utf-8').write(src)
+PATCH_HONK_RUST
+  fi
+  if ! grep -q 'honk-diy-rust-path' "$HONK_FEED/honk/build.sh"; then
+    echo "::error::honk build.sh 的工具链前置补丁没打上（上游 build.sh 结构变了？）"
+    exit 1
+  fi
 
   if command -v rustup >/dev/null 2>&1; then
     [ -n "$TC_MAIN" ] && rustup toolchain install "$TC_MAIN" --profile minimal 2>&1 | tail -2
