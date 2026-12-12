@@ -435,20 +435,46 @@ PATCH_HONK_RUST
     exit 1
   fi
 
-  # bpf-linker：eBPF 链接器。用预编译二进制，避免现场编 LLVM 后端（很慢）
-  if ! command -v bpf-linker >/dev/null 2>&1; then
-    BPF_LINKER_VER=0.10.4
-    BPF_LINKER_SHA=4dda77daab6c5f120a468e6d3ede2498f5bd47ece712172cfb7290176d93d015
-    if curl -fsSL -o /tmp/bpf-linker.tar.zst \
-        "https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VER}/bpf-linker-x86_64-unknown-linux-musl.tar.zst" \
-       && echo "${BPF_LINKER_SHA}  /tmp/bpf-linker.tar.zst" | sha256sum -c - >/dev/null 2>&1; then
-      mkdir -p "$HOME/.cargo/bin"
-      tar --zstd -xf /tmp/bpf-linker.tar.zst -C "$HOME/.cargo/bin"
-      echo "✅ bpf-linker ${BPF_LINKER_VER}"
-    else
-      echo "::error::bpf-linker 下载或 SHA256 校验失败"
+  # bpf-linker：eBPF 链接器。用预编译二进制，避免现场编 LLVM 后端（很慢）。
+  # 版本必须与 honk 钉的 nightly 所用 LLVM 匹配，否则 bpf-linker 读 rustc
+  # 产出的 bitcode 会失败（run 48991250781 实测）：
+  #   = note: ERROR llvm: Invalid record
+  #          Error: failure linking module .../honk_ebpf.*.rcgu.o
+  # 所以版本与哈希一律从 honk 仓库的 .github/ci/pins.env 读取（与官方 CI
+  # 同源），不写死 —— 之前写死 0.10.4，而 v0.1.0-beta.7 钉的是 0.11.0。
+  BPF_PINS="$HONK_FEED/honk/src/.github/ci/pins.env"
+  BPF_LINKER_VER=""
+  BPF_LINKER_SHA=""
+  if [ -f "$BPF_PINS" ]; then
+    BPF_LINKER_VER="$(sed -n 's/^BPF_LINKER_VERSION=//p' "$BPF_PINS" | tr -d '\r' | head -1)"
+    BPF_LINKER_SHA="$(sed -n 's/^BPF_LINKER_SHA256=//p' "$BPF_PINS" | tr -d '\r' | head -1)"
+  fi
+  BPF_LINKER_VER="${BPF_LINKER_VER:-0.11.0}"
+  echo "   bpf-linker 目标版本: ${BPF_LINKER_VER}${BPF_LINKER_SHA:+ (有哈希)}"
+
+  # 已装但版本不符时也要重装（缓存/镜像里可能残留旧版本）
+  if ! bpf-linker --version 2>/dev/null | grep -qF "$BPF_LINKER_VER"; then
+    BPF_URL="https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VER}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+    if ! curl -fsSL --retry 3 --retry-delay 5 -o /tmp/bpf-linker.tar.zst "$BPF_URL"; then
+      echo "::error::bpf-linker ${BPF_LINKER_VER} 下载失败"
       exit 1
     fi
+    if [ -n "$BPF_LINKER_SHA" ]; then
+      if ! echo "${BPF_LINKER_SHA}  /tmp/bpf-linker.tar.zst" | sha256sum -c - >/dev/null 2>&1; then
+        echo "::error::bpf-linker 压缩包 SHA256 与 pins.env 不符"
+        exit 1
+      fi
+    else
+      echo "::warning::pins.env 里没读到 BPF_LINKER_SHA256，跳过哈希校验"
+    fi
+    mkdir -p "$HOME/.cargo/bin"
+    if ! tar --zstd -xf /tmp/bpf-linker.tar.zst -C "$HOME/.cargo/bin"; then
+      echo "::error::bpf-linker 解包失败"
+      exit 1
+    fi
+    echo "✅ bpf-linker $(bpf-linker --version 2>&1 | head -1)"
+  else
+    echo "✅ bpf-linker 已就位: $(bpf-linker --version 2>&1 | head -1)"
   fi
   # 后续 make 步骤是新的 shell，必须显式把 cargo bin 目录带过去
   if [ -n "${GITHUB_PATH:-}" ]; then
