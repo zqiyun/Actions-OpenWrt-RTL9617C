@@ -73,9 +73,8 @@ ucode-mod-lua
 dnsmasq-full
 dnsmasq_full_ipset
 ip-full
-luci-i18n-frpc-zh-cn
-luci-i18n-zerotier-zh-cn
-luci-i18n-homeproxy-zh-cn
+# 这三条 i18n 随 frpc/zerotier/homeproxy 一起裁掉（2026-12-12），
+# 反向校验已写在上面的 for-zhangbin 段，此处不再要求 =y
 luci-app-upnp
 luci-i18n-upnp-zh-cn
 kmod-nft-bridge
