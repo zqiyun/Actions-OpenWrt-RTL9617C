@@ -923,7 +923,10 @@ jobs:
         if [ "$n" -eq 0 ]; then
           echo "::warning::没收到 honk 离线包（见「编译 honk 离线包」那步的日志）——固件本身不受影响"
         else
-          ( cd "$OUT" && sha256sum ./* > SHA256SUMS )
+          # 不能叫 SHA256SUMS：固件根目录已有 sha256sums，GitHub release
+          # asset 名大小写不敏感，softprops 会把两者当同一个资产，走
+          # update-a-release-asset 时找不到 id 报 404（run 49021081818）。
+          ( cd "$OUT" && sha256sum ./* > offline-SHA256SUMS.txt )
         fi
 
     - name: Upload firmware directory
