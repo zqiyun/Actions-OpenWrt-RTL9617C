@@ -19,20 +19,24 @@ luci-app-rtl9617c-qos-v2
 luci-app-rtl9617c-pe
 
 # ---------------------------------------------------------------
-# for-zhangbin 插件组合
-luci-app-frpc
-frpc
-luci-app-zerotier
-zerotier
-luci-app-homeproxy
-sing-box-tiny
+# for-zhangbin 插件组合 —— 2026-12-12 整组裁掉换 honk
+# 改为反向校验：任何一项被 defconfig 意外拉回都算失败
+# ---------------------------------------------------------------
+!frpc
+!luci-app-frpc
+!luci-i18n-frpc-zh-cn
+!zerotier
+!luci-app-zerotier
+!luci-i18n-zerotier-zh-cn
+!luci-app-homeproxy
+!luci-i18n-homeproxy-zh-cn
+!sing-box-tiny
 
-# 集客 AC：两个目录必须同时在（luci 界面的 LUCI_DEPENDS 依赖 gecoosac
-# 及其 PROVIDES），漏一个依赖就解析失败 → 整包被静默剔除
-luci-app-gecoosac
-gecoosac
-openssl-util
-coreutils-timeout
+# 集客 AC —— 2026-12-12 裁掉（15.5 MB）。openssl-util / coreutils-timeout
+# 保留：体积小且被其它脚本复用。
+!gecoosac
+!luci-app-gecoosac
+!luci-i18n-gecoosac-zh-cn
 
 # 硬件转发 / 隧道 / BBR 基础链路
 kmod-nf-flow
@@ -115,8 +119,9 @@ kmod-ip6tables
 kmod-ipt-nat6
 kmod-dummy
 libopenssl-conf
-luci-app-filebrowser
-luci-i18n-filebrowser-zh-cn
+# filebrowser 2026-12-12 裁掉
+!luci-app-filebrowser
+!luci-i18n-filebrowser-zh-cn
 ipset
 nftables-json
 !docker
@@ -165,6 +170,20 @@ pkg-installer
 luci-app-pkg-installer
 
 # ---------------------------------------------------------------
-# Squishy Bird 小游戏（dhxdltx/luci-app-squishybird，src-link feed: squishybird）
+# Squishy Bird 小游戏 —— 2026-12-12 裁掉
 # ---------------------------------------------------------------
-luci-app-squishybird
+!luci-app-squishybird
+
+# ---------------------------------------------------------------
+# honk（daeuniverse eBPF 透明代理，src-link feed: daeuniverse + honk/src 源码）
+# 若这里报 MISS，先看 diy-part1.sh 的 honk 段是否拉到了 feed 与源码，
+# 以及 Makefile 里的 +vmlinux-btf 是否被替换成 +vmlinux-btf-builtin。
+# ---------------------------------------------------------------
+honk
+luci-app-honk
+kmod-sched-bpf
+kmod-veth
+# honk DEPENDS 硬依赖（geoip/geosite 数据 + BTF 空壳包），缺任一项 honk 会被剔除
+v2ray-geoip
+v2ray-geosite
+vmlinux-btf-builtin

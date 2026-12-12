@@ -133,6 +133,9 @@ fi
 #   Makefile 放在子目录（feeds/squishybird/luci-app-squishybird/Makefile）才能正确索引。
 # feed 名只能用 \w，下划线避免 scripts/feeds 解析 feeds.conf.default 报语法错。
 # ---------------------------------------------------------
+ADD_SQUISHYBIRD=false   # 2026-12-12 按用户要求裁掉（省 1.2 MiB，且无代理用途）
+
+if [ "$ADD_SQUISHYBIRD" = "true" ]; then
 SQUISHY_FEED="${GITHUB_WORKSPACE:-$PWD}/squishybird-feed"
 if ! clone https://github.com/dhxdltx/luci-app-squishybird.git "$SQUISHY_FEED" main; then
   echo "::error::luci-app-squishybird 源码拉取失败"
@@ -147,13 +150,17 @@ else
   echo "::error::$SQUISHY_FEED/luci-app-squishybird/Makefile 不存在"
   exit 1
 fi
+fi
 
 # ---------------------------------------------------------
 # 插件开关
 # ---------------------------------------------------------
-ADD_GECOOSAC=true       # gecoosac + luci-app-gecoosac：集客 AC 控制器（JS 增强版）
-ADD_HOMEPROXY=true      # luci-app-homeproxy（若上游 feeds 已用 immortalwrt/luci 则自动跳过防撞车）
-ADD_ZEROTIER_LUCI=true  # luci-app-zerotier（若上游 feeds 已用 immortalwrt/luci 则自动跳过防撞车）
+# 2026-12-12：以下三项已按用户要求裁掉（frpc 14.9M / gecoosac 15.5M / homeproxy+sing-box 40M），
+# 全部设为 false —— 注意这些分支里带 exit 1 硬失败校验，若开着但 feed 拉不到会直接
+# 让整个 workflow 失败。
+ADD_GECOOSAC=false      # gecoosac + luci-app-gecoosac：集客 AC 控制器（已裁）
+ADD_HOMEPROXY=false     # luci-app-homeproxy + sing-box-tiny（已裁）
+ADD_ZEROTIER_LUCI=false # luci-app-zerotier（已裁）
 
 ADD_PASSWALL2=false     # luci-app-passwall2
 ADD_OPENCLASH=false     # luci-app-openclash ⚠ 依赖 Ruby/Rust，编译极慢
@@ -286,6 +293,125 @@ if [ "$ADD_GECOOSAC" = "true" ]; then
     exit 1
   fi
   rm -rf "$GECO_TMP"
+fi
+
+# ---------------------------------------------------------
+# honk（daeuniverse 的 eBPF 透明代理，dae 的 Rust 重写）
+#
+# 两种 feed 接法的区别：本脚本里其它 feed 都是标准布局（包目录直接在 feed 根下），
+# 而 honk 的 Makefile 不做 PKG_SOURCE 下载，Build/Prepare 直接 CP 同级的 src/
+# 目录，所以除了 clone feed 还要在 honk/ 里再 clone 一次上游源码，否则
+# 编译时报 "the source tree is missing at .../honk/src"。
+#
+# ⚠ 体积：honk-core 是静态链接的 Rust + BoringSSL + 内嵌 doona UI，
+#   apk 压缩后约 16MB、装完约 30MB 逻辑，xz 压进 squashfs 后约 8MB。
+#   实测本机型刷机后布局（2026-12-12 从设备确认）：
+#     ubi0_0 factory  124 KiB
+#     ubi0_1 fit      43.3 MiB  ← kernel + squashfs rootfs，当前固件已占满
+#     ubi0_2 rootfs_data 189.0 MiB ← 可写 overlay，装包空间充裕
+#   所以压力在 fit 卷：已裁掉 frpc/zerotier/homeproxy(sing-box)/gecoosac/
+#   filebrowser/squishybird，释放约 27MB 压缩空间，覆盖 honk 与 BTF 增量。
+# ---------------------------------------------------------
+ADD_HONK=true
+HONK_FEED_REPO=https://github.com/daeuniverse/openwrt-packages.git
+HONK_SRC_REPO=https://github.com/daeuniverse/honk.git
+HONK_TAG=v0.1.0-beta.7
+
+if [ "$ADD_HONK" = "true" ]; then
+  HONK_FEED="${GITHUB_WORKSPACE:-$PWD}/honk-feed"
+  if [ ! -d "$HONK_FEED" ]; then
+    if ! clone "$HONK_FEED_REPO" "$HONK_FEED" main; then
+      echo "::error::honk feed 拉取失败"
+      exit 1
+    fi
+  fi
+  if [ ! -f "$HONK_FEED/honk/Makefile" ] || [ ! -f "$HONK_FEED/luci-app-honk/Makefile" ]; then
+    echo "::error::$HONK_FEED 里没有 honk/ 或 luci-app-honk/，feed 结构可能变了"
+    exit 1
+  fi
+
+  if [ ! -d "$HONK_FEED/honk/src" ]; then
+    echo "--- git clone $HONK_SRC_REPO ($HONK_TAG) -> honk/src ---"
+    git clone --depth 1 -b "$HONK_TAG" "$HONK_SRC_REPO" "$HONK_FEED/honk/src" 2>&1 | tail -3
+  fi
+  if [ ! -f "$HONK_FEED/honk/src/Cargo.toml" ]; then
+    echo "::error::honk 源码没拉到（$HONK_FEED/honk/src/Cargo.toml 不存在）"
+    exit 1
+  fi
+
+  # 内核侧依赖改写：
+  # honk 的 DEPENDS 写死 +vmlinux-btf，那是给「内核不带 BTF 的官方 OpenWrt」
+  # 用的分离 blob 包（编译时必须传 VMLINUX_BTF_SRC，指向与本机 uname -r
+  # 精确匹配的 BTF 文件，我们手上没有）。
+  # ImmortalWrt 这套树我们直接让内核自带 BTF（.config 里
+  # CONFIG_KERNEL_DEBUG_INFO_BTF=y → 运行时 /sys/kernel/btf/vmlinux），
+  # 所以把依赖换成 feed 里的空壳包 vmlinux-btf-builtin（PROVIDES @vmlinux-btf）。
+  sed -i 's/+vmlinux-btf /+vmlinux-btf-builtin /' "$HONK_FEED/honk/Makefile"
+  if ! grep -q '+vmlinux-btf-builtin ' "$HONK_FEED/honk/Makefile"; then
+    echo "::error::honk Makefile 的 vmlinux-btf 依赖替换失败（上游 DEPENDS 变了？）"
+    exit 1
+  fi
+
+  if ! grep -q 'src-link daeuniverse ' feeds.conf.default; then
+    echo "src-link daeuniverse $HONK_FEED" >> feeds.conf.default
+    echo "✅ 已追加 honk feed: daeuniverse ($HONK_FEED)"
+  fi
+
+  # honk 是 Rust + eBPF(nightly) 项目，构建环境必须在 make 之前就位。
+  # 工具链版本一律从 honk 仓库自带的 rust-toolchain.toml 读，不写死。
+  tc_of() { sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$1" 2>/dev/null | head -1; }
+  TC_MAIN="$(tc_of "$HONK_FEED/honk/src/rust-toolchain.toml")"
+  TC_EBPF="$(tc_of "$HONK_FEED/honk/src/crates/honk-ebpf/rust-toolchain.toml")"
+  echo "   honk 工具链: main=${TC_MAIN:-<默认>} ebpf=${TC_EBPF:-<未读到>}"
+
+  if command -v rustup >/dev/null 2>&1; then
+    [ -n "$TC_MAIN" ] && rustup toolchain install "$TC_MAIN" --profile minimal 2>&1 | tail -2
+    if [ -n "$TC_EBPF" ]; then
+      # eBPF 对象要用 nightly 的 rust-src，llvm-tools 供 objcopy 之类使用
+      rustup toolchain install "$TC_EBPF" --profile minimal \
+        --component rust-src --component llvm-tools 2>&1 | tail -2
+    else
+      echo "::warning::没读到 honk-ebpf 的 nightly 工具链，eBPF 对象可能编不出来"
+    fi
+    # honk 用 `cargo build --target <arch>-unknown-linux-musl` 交叉编译，
+    # 主工具链得先装好对应 target 的 std
+    if [ -n "$TC_MAIN" ]; then
+      rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl \
+        --toolchain "$TC_MAIN" 2>&1 | tail -2
+    fi
+  else
+    echo "::error::runner 上没有 rustup，honk 无法构建"
+    exit 1
+  fi
+
+  # bpf-linker：eBPF 链接器。用预编译二进制，避免现场编 LLVM 后端（很慢）
+  if ! command -v bpf-linker >/dev/null 2>&1; then
+    BPF_LINKER_VER=0.10.4
+    BPF_LINKER_SHA=4dda77daab6c5f120a468e6d3ede2498f5bd47ece712172cfb7290176d93d015
+    if curl -fsSL -o /tmp/bpf-linker.tar.zst \
+        "https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VER}/bpf-linker-x86_64-unknown-linux-musl.tar.zst" \
+       && echo "${BPF_LINKER_SHA}  /tmp/bpf-linker.tar.zst" | sha256sum -c - >/dev/null 2>&1; then
+      mkdir -p "$HOME/.cargo/bin"
+      tar --zstd -xf /tmp/bpf-linker.tar.zst -C "$HOME/.cargo/bin"
+      echo "✅ bpf-linker ${BPF_LINKER_VER}"
+    else
+      echo "::error::bpf-linker 下载或 SHA256 校验失败"
+      exit 1
+    fi
+  fi
+  # 后续 make 步骤是新的 shell，必须显式把 cargo bin 目录带过去
+  if [ -n "${GITHUB_PATH:-}" ]; then
+    echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+  else
+    export PATH="$HOME/.cargo/bin:$PATH"
+  fi
+
+  # honk 的 BoringSSL / SQLite 走 CMake 构建，需要这些宿主工具
+  if command -v apt-get >/dev/null 2>&1; then
+    sudo apt-get update -qq >/dev/null 2>&1 || true
+    sudo apt-get install -y -qq --no-install-recommends \
+      cmake ninja-build pkg-config zstd perl 2>&1 | tail -2
+  fi
 fi
 
 # ---------------------------------------------------------
