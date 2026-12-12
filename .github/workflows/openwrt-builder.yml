@@ -639,6 +639,27 @@ jobs:
         echo "✅ host 编译戳记: $(find build_dir/host -name '.built' 2>/dev/null | wc -l) 个"
         echo "✅ 工具链完成戳: $(ls staging_dir/toolchain-*/stamp/.gcc_final_installed 2>/dev/null | wc -l) 个"
 
+    - name: 宿主工具一致性自检（libtool 宏）
+      # 工具链指纹只由 GCC/BINUTILS/LIBC + toolchain/ 目录哈希决定，**不含 tools/**；
+      # 而缓存里存的正是 staging_dir/host（tools 的产物）。
+      # 一旦上游 tools 与缓存里的版本对不上，staging_dir/host/share/aclocal 里
+      # 就会缺 libtool.m4/ltoptions.m4，所有走 autoreconf 的包都会在 LT_INIT 处炸：
+      #   Makefile.am:3: error: Libtool library used but 'LIBTOOL' is undefined
+      #   ./configure: line 4874: LT_INIT: command not found
+      # 2026-12-12 run 49004388641 就是这样连续干掉 libmnl 和 musl-fts 的。
+      # 这里按需重装 tools/libtool，避免为了一份缺失的 m4 重编整条工具链（26 分钟）。
+      if: env.REUSE_TOOLCHAIN == 'true'
+      run: |
+        cd /workdir/openwrt
+        if [ -f staging_dir/host/share/aclocal/libtool.m4 ] && [ -x staging_dir/host/bin/libtool ]; then
+          echo "✅ host libtool 完整（libtool.m4 存在）"
+          exit 0
+        fi
+        echo "::warning::staging_dir/host 缺少 libtool 宏，重装 tools/libtool"
+        rm -rf build_dir/host/libtool-* staging_dir/host/stamp/.libtool_installed
+        make tools/libtool/install -j"$(nproc)" V=s 2>&1 | tail -30
+        ls -l staging_dir/host/share/aclocal/libtool.m4 staging_dir/host/bin/libtool
+
     - name: 工具链复用结果
       run: |
         KEY="toolchain-v3-${{ steps.tc.outputs.fingerprint }}"
