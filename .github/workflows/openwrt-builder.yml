@@ -465,6 +465,7 @@ jobs:
         MISS=""
         BAD=""
         OK=""
+        MOD=""
         while IFS= read -r p; do
           if [ -z "$p" ]; then
             continue
@@ -472,14 +473,18 @@ jobs:
           case "$p" in
             \!*)
               q="${p#!}"
-              if grep -q "^CONFIG_PACKAGE_${q}=y" .config; then
+              # =m 也算「被启用」（会编成 apk），所以两个都要拦
+              if grep -qE "^CONFIG_PACKAGE_${q}=[ym]$" .config; then
                 echo "::error::${q} 不应启用（清单里带 ! 前缀）"
                 BAD="$BAD $q"
               fi
               ;;
             *)
-              if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
+              # =y 进 rootfs；=m 只编成 apk 不进固件（honk 走 fallback 就是这个形态）
+              if grep -qE "^CONFIG_PACKAGE_${p}=y$" .config; then
                 OK="$OK $p"
+              elif grep -qE "^CONFIG_PACKAGE_${p}=m$" .config; then
+                MOD="$MOD $p"
               else
                 MISS="$MISS $p"
               fi
@@ -497,7 +502,8 @@ jobs:
         if [ -n "$BAD" ]; then
           exit 1
         fi
-        echo "✅ 关键包校验通过:$OK"
+        echo "✅ 关键包校验通过（进固件 =y）:$OK"
+        echo "✅ 只编 apk 不进固件（=m）:$MOD"
 
     # =========================================================
     # 工具链缓存
@@ -736,6 +742,31 @@ jobs:
         #   → 这一步把它删残 → sing-box 1.14.3 编译失败。
         find dl -maxdepth 1 -type f -size -1024c -printf '%s\t%p\n' -exec rm -f {} + || true
 
+    # ---------------------------------------------------------------
+    # honk 走 fallback：配置里 honk 是 =m（只编不装），make world 会把它编成
+    # bin/packages/<arch>/base/*.apk，但不进 rootfs。这里先单独编一遍：
+    #   1) Rust + eBPF 工具链问题（rustup / bpf-linker / npm / cmake）会立刻
+    #      暴露，不用等整包编完 40 分钟才发现；
+    #   2) 万一这棵树里 =m 的包不参与 world，也能保证 apk 一定被造出来
+    #      （编完 world 会跳过它，build_dir 里的 stamp 已存在）。
+    # ---------------------------------------------------------------
+    - name: 预编译 honk（离线包，不进固件）
+      run: |
+        cd openwrt
+        set -o pipefail
+        ok=0
+        for t in package/feeds/daeuniverse/honk package/honk; do
+          echo "--- make ${t}/compile ---"
+          if make "${t}/compile" -j$(nproc) V=s 2>&1 | tail -80; then
+            ok=1
+            break
+          fi
+          echo "::warning::${t}/compile 没成功，换下一个 target 名再试"
+        done
+        echo "--- bin/packages 下的 honk / geo 产物 ---"
+        find bin/packages -maxdepth 3 \( -name 'honk*' -o -name 'v2ray-geo*' \) -print 2>/dev/null | head -20 || true
+        [ "$ok" = "1" ] || { echo "::error::honk 预编译失败（=m 离线包造不出来）"; exit 1; }
+
     - name: Compile the firmware
       id: compile
       run: |
@@ -804,6 +835,38 @@ jobs:
         rm -rf packages
         echo "FIRMWARE=$PWD" >> "$GITHUB_ENV"
         echo "status=success" >> "$GITHUB_OUTPUT"
+
+    # ---------------------------------------------------------------
+    # fallback 的关键一步：把 =m 编出来的 honk 相关 apk 收进固件产物目录。
+    #
+    # 为什么不能直接装进固件：ubi0_1 fit 卷 43.3 MiB 装「内核 + squashfs」
+    # 且已占满，honk apk 压缩后 ~16 MB，塞进去镜像直接超容量刷不进去。
+    # 而 ubi0_2 rootfs_data 有 189 MiB 空闲 —— 刷机后 apk add 装到 overlay
+    # 就完事，内核侧的 veth / cls_bpf / BTF 已经随固件带上了。
+    #
+    # 产物落到 $FIRMWARE/offline/，和固件同目录，一起进 artifact 和 Release。
+    # ---------------------------------------------------------------
+    - name: 收集 honk 离线安装包
+      if: steps.organize.outputs.status == 'success' && !cancelled()
+      run: |
+        cd "$GITHUB_WORKSPACE/openwrt/bin"
+        OUT="$FIRMWARE/offline"
+        mkdir -p "$OUT"
+        n=0
+        for pat in 'honk-*' 'luci-app-honk-*' 'luci-i18n-honk-*' 'v2ray-geoip-*' 'v2ray-geosite-*'; do
+          for f in packages/*/*/$pat.apk packages/*/*/$pat.ipk; do
+            [ -f "$f" ] || continue
+            cp -f "$f" "$OUT/"
+            n=$((n+1))
+          done
+        done
+        echo "收集到 ${n} 个离线包："
+        ls -lh "$OUT"
+        if [ "$n" -eq 0 ]; then
+          echo "::error::bin/packages 下没有 honk 相关包 —— 确认 honk 在 .config 里是 =m，且 =m 参与了 make"
+          exit 1
+        fi
+        ( cd "$OUT" && sha256sum ./* > SHA256SUMS )
 
     - name: Upload firmware directory
       uses: actions/upload-artifact@main

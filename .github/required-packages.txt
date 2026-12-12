@@ -177,6 +177,11 @@ luci-app-pkg-installer
 # honk（daeuniverse eBPF 透明代理，src-link feed: daeuniverse + honk/src 源码）
 # 若这里报 MISS，先看 diy-part1.sh 的 honk 段是否拉到了 feed 与源码，
 # 以及 Makefile 里的 +vmlinux-btf 是否被替换成 +vmlinux-btf-builtin。
+#
+# fallback 形态（2026-12-13 起）：honk / luci-app-honk / v2ray-geo* 是 =m
+# （只编成 apk 不进固件，刷机后装到 rootfs_data），校验步骤对 =m 也认通过；
+# kmod-sched-bpf / kmod-veth / vmlinux-btf-builtin 必须是 =y 进固件，
+# 它们是 honk 的运行时前提，装包补不了（内核里没有就是没有）。
 # ---------------------------------------------------------------
 honk
 luci-app-honk

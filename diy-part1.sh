@@ -310,7 +310,11 @@ fi
 #     ubi0_1 fit      43.3 MiB  ← kernel + squashfs rootfs，当前固件已占满
 #     ubi0_2 rootfs_data 189.0 MiB ← 可写 overlay，装包空间充裕
 #   所以压力在 fit 卷：已裁掉 frpc/zerotier/homeproxy(sing-box)/gecoosac/
-#   filebrowser/squishybird，释放约 27MB 压缩空间，覆盖 honk 与 BTF 增量。
+#   filebrowser/squishybird，释放约 27MB 压缩空间，覆盖 BTF 增量。
+#   honk 本体最终走 fallback —— .config 里 honk/luci-app-honk/v2ray-geo* 是
+#   =m（只编 apk 不进固件），workflow 把它收进固件产物的 offline/ 目录，
+#   刷机后 apk add 装到 189MB 的 rootfs_data。内核侧 veth/cls_bpf/BTF
+#   仍必须 =y 进固件，那是 honk 的运行时前提。
 # ---------------------------------------------------------
 ADD_HONK=true
 HONK_FEED_REPO=https://github.com/daeuniverse/openwrt-packages.git
