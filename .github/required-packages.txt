@@ -178,16 +178,19 @@ luci-app-pkg-installer
 # 若这里报 MISS，先看 diy-part1.sh 的 honk 段是否拉到了 feed 与源码，
 # 以及 Makefile 里的 +vmlinux-btf 是否被替换成 +vmlinux-btf-builtin。
 #
-# fallback 形态（2026-12-13 起）：honk / luci-app-honk / v2ray-geo* 是 =m
-# （只编成 apk 不进固件，刷机后装到 rootfs_data），校验步骤对 =m 也认通过；
-# kmod-sched-bpf / kmod-veth / vmlinux-btf-builtin 必须是 =y 进固件，
-# 它们是 honk 的运行时前提，装包补不了（内核里没有就是没有）。
+# fallback 形态（2026-12-13 起）：honk 本体**根本不进固件编译图**。
+#   · 固件里只留运行时前提：kmod-sched-bpf / kmod-veth / vmlinux-btf-builtin
+#     （内核 veth / cls_bpf / BTF，装包补不了，必须在固件里）
+#   · honk / luci-app-honk / v2ray-geo* 由 workflow 在「固件编完之后」单独
+#     make 成 apk，放进产物 offline/，刷机后装到 rootfs_data（189MB 空闲）
+#   所以这三类在这里写成 !（必须不存在），否则 make world 会去编 honk，
+#   编崩了整个镜像就没了 —— run 49003081826 就是这么废掉的。
 # ---------------------------------------------------------------
-honk
-luci-app-honk
+!honk
+!luci-app-honk
 kmod-sched-bpf
 kmod-veth
-# honk DEPENDS 硬依赖（geoip/geosite 数据 + BTF 空壳包），缺任一项 honk 会被剔除
-v2ray-geoip
-v2ray-geosite
 vmlinux-btf-builtin
+# 下面两个也是「编成 apk 不进固件」，所以要求固件里不存在
+!v2ray-geoip
+!v2ray-geosite

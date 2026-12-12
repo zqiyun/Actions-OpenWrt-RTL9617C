@@ -742,30 +742,6 @@ jobs:
         #   → 这一步把它删残 → sing-box 1.14.3 编译失败。
         find dl -maxdepth 1 -type f -size -1024c -printf '%s\t%p\n' -exec rm -f {} + || true
 
-    # ---------------------------------------------------------------
-    # honk 走 fallback：配置里 honk 是 =m（只编不装），make world 会把它编成
-    # bin/packages/<arch>/base/*.apk，但不进 rootfs。这里先单独编一遍：
-    #   1) Rust + eBPF 工具链问题（rustup / bpf-linker / npm / cmake）会立刻
-    #      暴露，不用等整包编完 40 分钟才发现；
-    #   2) 万一这棵树里 =m 的包不参与 world，也能保证 apk 一定被造出来
-    #      （编完 world 会跳过它，build_dir 里的 stamp 已存在）。
-    # ---------------------------------------------------------------
-    - name: 预编译 honk（离线包，不进固件）
-      run: |
-        cd openwrt
-        set -o pipefail
-        ok=0
-        for t in package/feeds/daeuniverse/honk package/honk; do
-          echo "--- make ${t}/compile ---"
-          if make "${t}/compile" -j$(nproc) V=s 2>&1 | tail -80; then
-            ok=1
-            break
-          fi
-          echo "::warning::${t}/compile 没成功，换下一个 target 名再试"
-        done
-        echo "--- bin/packages 下的 honk / geo 产物 ---"
-        find bin/packages -maxdepth 3 \( -name 'honk*' -o -name 'v2ray-geo*' \) -print 2>/dev/null | head -20 || true
-        [ "$ok" = "1" ] || { echo "::error::honk 预编译失败（=m 离线包造不出来）"; exit 1; }
 
     - name: Compile the firmware
       id: compile
@@ -837,14 +813,62 @@ jobs:
         echo "status=success" >> "$GITHUB_OUTPUT"
 
     # ---------------------------------------------------------------
-    # fallback 的关键一步：把 =m 编出来的 honk 相关 apk 收进固件产物目录。
+    # fallback 的核心：固件编完落盘之后，再单独编 honk 的 apk。
+    #
+    # 为什么放在这个位置（而不是 make 之前）：
+    #   · honk 在 .config 里是「不选」。写 =m 的话 make world 会去编它，
+    #     它一旦编崩整个镜像就没了 —— run 49003081826 就是这么废的。
+    #   · 放到镜像编完之后，honk 出任何问题都只丢 apk、不丢固件，
+    #     而且此时工具链 / 内核 / staging_dir 全部就位，不会再踩
+    #     「单包编译时前置没准备好」那类坑（run 49003081826 的报错
+    #     就藏在 host 工具编译里，被 tail 截掉了）。
+    #
+    # 为什么要重新 defconfig：包没被选中时 make 不会生成
+    # package/feeds/daeuniverse/honk/compile 这个 target，必须先把
+    # 四个包写成 =m 再 defconfig，规则才存在。镜像已经生成，改 .config
+    # 不会影响固件。
+    # ---------------------------------------------------------------
+    - name: 编译 honk 离线包（不进固件）
+      id: honk
+      if: steps.organize.outputs.status == 'success' && !cancelled()
+      run: |
+        cd openwrt
+        for pkg in honk luci-app-honk v2ray-geoip v2ray-geosite; do
+          sed -i "/^CONFIG_PACKAGE_${pkg}=/d" .config
+          echo "CONFIG_PACKAGE_${pkg}=m" >> .config
+        done
+        make defconfig > /dev/null 2>&1 || true
+        grep -E "^CONFIG_PACKAGE_(honk|luci-app-honk|v2ray-geoip|v2ray-geosite)=" .config
+
+        LOG="$RUNNER_TEMP/honk-build.log"
+        if make package/feeds/daeuniverse/honk/compile -j$(nproc) V=s > "$LOG" 2>&1; then
+          echo "✅ honk apk 编译完成"
+          echo "status=success" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::honk 编译失败 —— 固件仍然可用（内核侧 veth/cls_bpf/BTF 已带上），只是没 apk"
+          echo "status=fail" >> "$GITHUB_OUTPUT"
+          tail -150 "$LOG"
+        fi
+        echo "--- bin/packages 里的 honk / geo 产物 ---"
+        find bin/packages -maxdepth 3 \( -name 'honk*' -o -name 'v2ray-geo*' \) -print 2>/dev/null || true
+
+    - name: 保存 honk 编译日志
+      if: steps.honk.outputs.status == 'fail' && !cancelled()
+      uses: actions/upload-artifact@main
+      with:
+        name: honk-build-log
+        path: ${{ runner.temp }}/honk-build.log
+
+    # ---------------------------------------------------------------
+    # 把 honk 相关 apk 收进固件产物目录。
     #
     # 为什么不能直接装进固件：ubi0_1 fit 卷 43.3 MiB 装「内核 + squashfs」
     # 且已占满，honk apk 压缩后 ~16 MB，塞进去镜像直接超容量刷不进去。
     # 而 ubi0_2 rootfs_data 有 189 MiB 空闲 —— 刷机后 apk add 装到 overlay
     # 就完事，内核侧的 veth / cls_bpf / BTF 已经随固件带上了。
     #
-    # 产物落到 $FIRMWARE/offline/，和固件同目录，一起进 artifact 和 Release。
+    # 产物落到 $FIRMWARE/offline/，和固件同目录一起进 artifact。
+    # 收不到包只警告不失败：固件本身是完整的、能刷。
     # ---------------------------------------------------------------
     - name: 收集 honk 离线安装包
       if: steps.organize.outputs.status == 'success' && !cancelled()
@@ -863,10 +887,10 @@ jobs:
         echo "收集到 ${n} 个离线包："
         ls -lh "$OUT"
         if [ "$n" -eq 0 ]; then
-          echo "::error::bin/packages 下没有 honk 相关包 —— 确认 honk 在 .config 里是 =m，且 =m 参与了 make"
-          exit 1
+          echo "::warning::没收到 honk 离线包（见「编译 honk 离线包」那步的日志）——固件本身不受影响"
+        else
+          ( cd "$OUT" && sha256sum ./* > SHA256SUMS )
         fi
-        ( cd "$OUT" && sha256sum ./* > SHA256SUMS )
 
     - name: Upload firmware directory
       uses: actions/upload-artifact@main
@@ -898,7 +922,10 @@ jobs:
       with:
         tag_name: ${{ steps.tag.outputs.release_tag }}
         body_path: release.txt
-        files: ${{ env.FIRMWARE }}/*
+        # 两段 glob：固件本体 + offline/ 里的 honk 离线包（单行 glob 不会递归）
+        files: |
+          ${{ env.FIRMWARE }}/*
+          ${{ env.FIRMWARE }}/offline/*
 
     - name: Delete workflow runs
       if: (!cancelled())
