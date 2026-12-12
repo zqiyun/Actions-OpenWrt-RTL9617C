@@ -352,6 +352,48 @@ if [ "$ADD_HONK" = "true" ]; then
     exit 1
   fi
 
+  # 工具链被抢占的修正（run 48974727052 实测）：
+  # OpenWrt 的 feeds/packages/lang/rust 会把 host rustc 1.96.1 装进
+  # staging_dir/host/bin，而 make 给 recipe 的 PATH 把 staging_dir/host/bin
+  # 排在 $HOME/.cargo/bin 之前。于是 diy-part1 里 rustup 装的 1.100.0 形同
+  # 摆设，honk 的 aya 0.16 直接拒绝：
+  #   error: rustc 1.96.1 is not supported ... aya@0.16.0 requires rustc 1.98.0
+  # 修法：在 Build/Compile 里显式前置 $HOME/.cargo/bin，并用 RUSTUP_TOOLCHAIN
+  # 钉住主工具链。build.rs 里 `cargo +<nightly>` 的 +channel 优先级高于该
+  # 环境变量，eBPF 对象仍走 crates/honk-ebpf 锁定的 nightly，不受影响。
+  if ! grep -q 'HONK_RUST_TOOLCHAIN' "$HONK_FEED/honk/Makefile"; then
+    python3 - "$HONK_FEED/honk/Makefile" "${TC_MAIN:-1.100.0}" <<'PATCH_HONK_TC'
+import io, sys
+
+path, tc = sys.argv[1], sys.argv[2]
+src = io.open(path, encoding='utf-8').read()
+
+src = src.replace(
+    'HONK_SRC:=$(PKG_DIR)/src',
+    'HONK_SRC:=$(PKG_DIR)/src\n'
+    '\n'
+    '# honk 必须用 rustup 装的主工具链（见 diy-part1.sh），\n'
+    '# 否则会被 OpenWrt 自带的 host rustc 抢占。\n'
+    'HONK_RUST_TOOLCHAIN:=%s' % tc,
+    1)
+
+src = src.replace(
+    '\tsh "$(PKG_DIR)/build.sh"',
+    '\tPATH="$$HOME/.cargo/bin:$$PATH" \\\n'
+    '\tCARGO_HOME="$$HOME/.cargo" \\\n'
+    '\tRUSTUP_HOME="$$HOME/.rustup" \\\n'
+    '\tRUSTUP_TOOLCHAIN="$(HONK_RUST_TOOLCHAIN)" \\\n'
+    '\tsh "$(PKG_DIR)/build.sh"',
+    1)
+
+io.open(path, 'w', encoding='utf-8').write(src)
+PATCH_HONK_TC
+  fi
+  if ! grep -q 'RUSTUP_TOOLCHAIN="$(HONK_RUST_TOOLCHAIN)"' "$HONK_FEED/honk/Makefile"; then
+    echo "::error::honk Makefile 的工具链前置补丁没打上（Build/Compile 结构变了？）"
+    exit 1
+  fi
+
   if ! grep -q 'src-link daeuniverse ' feeds.conf.default; then
     echo "src-link daeuniverse $HONK_FEED" >> feeds.conf.default
     echo "✅ 已追加 honk feed: daeuniverse ($HONK_FEED)"
