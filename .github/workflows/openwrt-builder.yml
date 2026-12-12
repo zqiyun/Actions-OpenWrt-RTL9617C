@@ -651,14 +651,27 @@ jobs:
       if: env.REUSE_TOOLCHAIN == 'true'
       run: |
         cd /workdir/openwrt
-        if [ -f staging_dir/host/share/aclocal/libtool.m4 ] && [ -x staging_dir/host/bin/libtool ]; then
-          echo "✅ host libtool 完整（libtool.m4 存在）"
+        M4DIR=staging_dir/host/share/aclocal
+        # 只查文件存在不够（run 49014846289 的教训）：缓存里的 libtool.m4 在、
+        # bin/libtool 也可执行，但其中不含可用的 LT_INIT 宏定义，autoreconf
+        # 展开不了 LT_INIT → musl-fts 在 automake/ configure 两处炸。
+        # 必须确认宏"内容"真的可被 aclocal 找到（LT_INIT 可能在 libtool.m4
+        # 或 lt*.m4，故整目录 grep，不猜文件名）。
+        if [ -x staging_dir/host/bin/libtool ] \
+           && grep -rq 'AC_DEFUN(\[LT_INIT\]' "$M4DIR" 2>/dev/null; then
+          echo "✅ host libtool 完整（LT_INIT 宏可用）"
           exit 0
         fi
-        echo "::warning::staging_dir/host 缺少 libtool 宏，重装 tools/libtool"
+        echo "::warning::libtool 宏不完整（LT_INIT 不可用），强制重装 tools/libtool"
         rm -rf build_dir/host/libtool-* staging_dir/host/stamp/.libtool_installed
+        rm -f "$M4DIR"/libtool.m4 "$M4DIR"/lt*.m4
         make tools/libtool/install -j"$(nproc)" V=s 2>&1 | tail -30
-        ls -l staging_dir/host/share/aclocal/libtool.m4 staging_dir/host/bin/libtool
+        if grep -rq 'AC_DEFUN(\[LT_INIT\]' "$M4DIR" 2>/dev/null; then
+          echo "✅ LT_INIT 宏已恢复"
+        else
+          echo "::error::重装后 LT_INIT 宏仍不可用，请改用 reuse_toolchain=false 重建工具链"
+          exit 1
+        fi
 
     - name: 工具链复用结果
       run: |
