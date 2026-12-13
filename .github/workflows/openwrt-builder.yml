@@ -839,6 +839,33 @@ jobs:
         echo "DEVICE_NAME=_${DN}" >> "$GITHUB_ENV"
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
 
+    - name: 校验 honk 出厂配置（防止补丁失效）
+      if: steps.compile.outputs.status == 'success' && !cancelled()
+      run: |
+        # 2026-12-13 设备实测：固件里 honk.main.enabled='0' → init.d 直接 return，
+        # 面板显示未启动；control.sh 只认带路径的 modules.builtin → 内置的
+        # sch_ingress 被误判缺失，preflight 失败。diy-part1.sh 已在编译前修好
+        # 源码，这一步负责「编译产物里真的生效」，避免改了脚本却撞上缓存/路径。
+        set -u
+        R=$(ls -d openwrt/build_dir/target-*/root-* 2>/dev/null | head -1)
+        if [ -z "$R" ] || [ ! -f "$R/etc/config/honk" ]; then
+          echo "::warning::rootfs 暂存目录里没有 /etc/config/honk，跳过产物校验"
+          exit 0
+        fi
+        echo "rootfs 暂存: $R"
+        grep -q "option enabled '1'" "$R/etc/config/honk" \
+          || { echo "::error::honk 默认仍是 enabled=0，开机不会自启"; exit 1; }
+        grep -qF '(^|/)' "$R/usr/share/honk/control.sh" \
+          || { echo "::error::control.sh 仍是旧的模块判据，sch_ingress 会被误判缺失"; exit 1; }
+        grep -q "honk-firmware-defaults v1" "$R/etc/uci-defaults/90-honk" \
+          || { echo "::error::uci-defaults 兜底缺失，重刷固件后旧配置不会被纠正"; exit 1; }
+        if [ -e "$R/etc/rc.d/S95honk" ]; then
+          echo "自启链接: $(readlink "$R/etc/rc.d/S95honk" 2>/dev/null || echo present)"
+        else
+          echo "::warning::暂存目录里还没有 rc.d/S95honk（通常由打包阶段生成），以产物解包复核为准"
+        fi
+        echo "✅ honk 出厂配置校验通过"
+
     - name: 报告镜像体积（不阻断）
       if: steps.compile.outputs.status == 'success' && !cancelled()
       run: |
