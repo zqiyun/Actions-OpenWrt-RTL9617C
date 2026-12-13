@@ -697,6 +697,9 @@ jobs:
         # ---- 2) 功能级探测：模拟 musl-fts 的 autoreconf 流程 ----
         #   判据只看"aclocal 能不能把 LT_INIT 展开"：musl-fts / libmnl 失败时的
         #   征象就是 "not using Libtool" + "LT_INIT: command not found"。
+        #   展开成功时 aclocal.m4 里一定有 libtool.m4/ltoptions.m4 带进来的
+        #   _LT_AC_TAGCONFIG / _LT_PROG_EGREP 定义（缺 lt*.m4 时 gtmarks 还会报
+        #   "couldn't find macro file lt~obsolete.m4"，但那条在 aclocal 末尾可能被截断）。
         #   不拿 automake 生成 Makefile.in 当判据（那要求 configure.ac 里配齐
         #   AC_CONFIG_FILES/AC_PROG_CC，与本题无关，纯粹是探测工程自身的问题）。
         #   aclocal 的额外搜索目录靠 ACLOCAL_INCLUDE 传给 OpenWrt 的包装脚本。
@@ -711,17 +714,21 @@ jobs:
               'AC_OUTPUT'
           } > "$d/configure.ac"
           touch "$d/Makefile.am"
+          #   ⚠ 必须和包编译时一模一样：不能用 -I（-I 只影响本地 aclocal 自身），
+          #   真正的 m4 搜索路径是包装脚本里的 $ACLOCAL_INCLUDE。只用 -I 时
+          #   m4 摊平过程会把 -I 的搜索路径重置掉 → 编译 musl-fts / libmnl 时
+          #   照样 "not using Libtool"（2026-12-13 run 49122680728 就栽在这）。
           rc=0
           ( cd "$d" && env PATH="$HBIN:$PATH" STAGING_DIR_HOST="$STAGING_DIR_HOST" \
                 ACLOCAL_INCLUDE="-I $M4DIR" \
                 M4="$HBIN/m4" \
-                "$HBIN/aclocal" --force -I "$M4DIR" < /dev/null > /tmp/lt_probe.log 2>&1 ) || rc=1
+                "$HBIN/aclocal" --force < /dev/null > /tmp/lt_probe.log 2>&1 ) || rc=1
           if grep -q 'aclocal.real: not found' /tmp/lt_probe.log; then rc=1; fi
           if grep -qi "not using Libtool\|Libtool library used but \|couldn't find macro file" /tmp/lt_probe.log; then rc=1; fi
           if grep -q 'LT_INIT' /tmp/lt_probe.log; then rc=1; fi
-          # 展开成功时 aclocal.m4 里会出现 LT_INIT 的 _LT_* 辅助宏定义，
-          # 以及子目录 autom4te.cache（aclocal 真的跑过）；两者都要有。
-          if ! grep -q '_LT_PROG_EGREP\|lt_decl_allgtm\|_LT_AC_TAGCONFIG' "$d/aclocal.m4" 2>/dev/null; then rc=1; fi
+          # 展开成功时 aclocal.m4 里一定有 libtool.m4 带进来的 _LT_AC_TAGCONFIG
+          # （本地实测：libtool.m4 单独在也够，_LT_PROG_EGREP 不一定有，别拿它当判据）。
+          if ! grep -qF 'AC_DEFUN([_LT_AC_TAGCONFIG])' "$d/aclocal.m4" 2>/dev/null; then rc=1; fi
           rm -rf "$d"
           return $rc
         }
