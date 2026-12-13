@@ -671,25 +671,52 @@ jobs:
         # 坏 A：只有 bin/aclocal（perl 本体）→ 没人造 aclocal.real
         # 坏 B：aclocal.real 在，包装脚本丢了
         # 坏 C：两个都没有 → 清 automake 戳记，交给下面的 make tools/install 重编
+        #   坏 D（2026-12-13 run 49125259309 实测）：bin/aclocal 和 bin/aclocal.real
+        #   都是包装脚本 —— automake 1.18 自己安装出来的 bin/aclocal 就是包装脚本，
+        #   上游 Makefile 的 `mv bin/aclocal bin/aclocal.real` 把包装脚本搬成了
+        #   aclocal.real，于是链子变成「包装 → 包装 → 没人」。旧判据只看
+        #   「aclocal 里有 aclocal.real 且 aclocal.real 存在」，把这种情况当成正常，
+        #   结果 probe 通过、tools 阶段跳过、musl-fts 编译时才炸。必须验 aclocal.real
+        #   是 perl 本体。
         fix_aclocal_wrapper() {
+          local ok=0
           if [ -f "$HBIN/aclocal" ] && head -1 "$HBIN/aclocal" | grep -q 'sh' \
-             && grep -q 'aclocal.real' "$HBIN/aclocal" && [ -f "$HBIN/aclocal.real" ]; then
-            echo "✅ aclocal 包装脚本形态正常"
+             && grep -q 'aclocal.real' "$HBIN/aclocal" \
+             && [ -f "$HBIN/aclocal.real" ] && head -1 "$HBIN/aclocal.real" | grep -q 'perl'; then
+            echo "✅ aclocal 包装脚本形态正常（aclocal = sh 包装，aclocal.real = perl 本体）"
             return 0
           fi
           echo "::warning::aclocal 形态异常，开始修复"
           ls -l "$HBIN/aclocal" "$HBIN/aclocal.real" 2>/dev/null || true
-          if [ -f "$HBIN/aclocal" ] && head -1 "$HBIN/aclocal" | grep -q 'perl'; then
+          # aclocal.real 必须是 perl 本体；它若也是包装脚本，先把它降到 perl
+          if [ -f "$HBIN/aclocal.real" ] && ! head -1 "$HBIN/aclocal.real" | grep -q 'perl'; then
+            # 上游这次安装出来的 perl 本体还在 —— automake 的 Install 会把
+            # $(HOST_BUILD_DIR)/bin/aclocal 装成 STAGING/bin/aclocal，再 mv。
+            # 这里直接从 build_dir 里的安装产物恢复一份 perl 本体。
+            local src
+            src=$(ls -1 build_dir/host/automake-*/ 2>/dev/null | head -0; \
+                  find build_dir/host/automake-*/ -maxdepth 3 -name 'aclocal*' -type f -print 2>/dev/null | head -1)
+            if [ -n "$src" ] && head -1 "$src" | grep -q 'perl'; then
+              cp -f "$src" "$HBIN/aclocal.real"
+              chmod 755 "$HBIN/aclocal.real"
+              echo "✅ 从 $src 恢复了 perl 版 aclocal.real"
+            else
+              echo "::warning::找不到 perl 版 aclocal 本体，清 automake 戳记强制重编"
+              rm -rf build_dir/host/automake-* staging_dir/host/stamp/.automake_installed
+              return 1
+            fi
+          fi
+          if [ ! -f "$HBIN/aclocal.real" ] && [ -f "$HBIN/aclocal" ] && head -1 "$HBIN/aclocal" | grep -q 'perl'; then
             mv -f "$HBIN/aclocal" "$HBIN/aclocal.real"
             echo "→ bin/aclocal 是 perl 本体，已改名为 aclocal.real"
           fi
-          if [ -f "$HBIN/aclocal.real" ]; then
+          if [ -f "$HBIN/aclocal.real" ] && head -1 "$HBIN/aclocal.real" | grep -q 'perl'; then
             printf '%s\n' '#!/usr/bin/env sh' '${STAGING_DIR_HOST}/bin/aclocal.real $ACLOCAL_INCLUDE $@' > "$HBIN/aclocal"
             chmod 755 "$HBIN/aclocal"
             echo "✅ 已重建 bin/aclocal 包装脚本"
             return 0
           fi
-          echo "::warning::bin/aclocal 与 aclocal.real 都不在，清 automake 戳记强制重编"
+          echo "::warning::bin/aclocal 与 perl 版 aclocal.real 都不在，清 automake 戳记强制重编"
           rm -rf build_dir/host/automake-* staging_dir/host/stamp/.automake_installed
           return 1
         }
@@ -736,35 +763,52 @@ jobs:
           [ -x "$HBIN/aclocal" ] && [ -x "$HBIN/aclocal.real" ] && [ -x "$HBIN/libtool" ] \
             && grep -rqF 'AC_DEFUN([LT_INIT]' "$M4DIR" 2>/dev/null
         }
+        reinstall_host_autotools() {
+          # 注意：`make tools/libtool/install` 这种单工具 install 目标在顶层**不存在**。
+          # toplevel.mk 只有 `%::` 转发，tools/Makefile 只生成 $(curdir)/install
+          # 与 $(curdir)/<name>/compile，所以 run 49097511267 报
+          #   make[1]: *** No rule to make target 'tools/libtool/install'
+          # 正确做法是走 `make tools/install`：未被清掉的工具靠 stamp 直接跳过，
+          # 只有上面刚 rm 掉的那几个会重编（约 3~6 分钟）。
+          rm -rf build_dir/host/libtool-* build_dir/host/autoconf-* build_dir/host/automake-* build_dir/host/m4-*
+          rm -f staging_dir/host/stamp/.libtool_installed \
+                staging_dir/host/stamp/.autoconf_installed \
+                staging_dir/host/stamp/.automake_installed \
+                staging_dir/host/stamp/.m4_installed
+          rm -f "$M4DIR"/libtool.m4 "$M4DIR"/lt*.m4
+          if ! make tools/install -j"$(nproc)" V=s > /tmp/tools_reinstall.log 2>&1; then
+            echo "::warning::make tools/install 失败，末尾 40 行："
+            tail -40 /tmp/tools_reinstall.log || true
+          else
+            echo "✅ tools/install 完成（$(grep -c '^make\[' /tmp/tools_reinstall.log || true) 条 make 记录）"
+          fi
+          fix_aclocal_wrapper || true
+        }
 
+        # ---- 2.5) tools 戳记一致性修补 ----
+        # ★ run 49125259309（2026-12-13）暴露出真正的根因：
+        #   「修正缓存恢复出来的时间戳」那步只把戳记推到未来，却让 tools 的
+        #   .built / 工具 stamp 与 stdbool.h 这类头文件混在同一批里。
+        #   OpenWrt 的 gcc/target 判定会用到这些头文件，mtime 被推到未来后
+        #   `make world` 认定 tools 全部过期 → 重跑 tools/compile：libtool 报
+        #   "Nothing to be done"（不重装 → share/aclocal 里没有 libtool.m4），
+        #   紧接着 automake 走 "./bin/aclocal install" → Install 里
+        #   `mv bin/aclocal bin/aclocal.real` 把上游安装的 perl 本体搬走，
+        #   但上游这次生成的 bin/aclocal 是 1.18 的包装脚本（内容含
+        #   aclocal.real）→ 我们的 fix_aclocal_wrapper 既不修也不报错，留下
+        #   一个坏的「包装脚本 + aclocal.real 是另一个包装脚本」形态 →
+        #   musl-fts 的 aclocal 只跑出一层包装 → not using Libtool → LT_INIT undefined。
+        #   修法：清掉 tools 编译戳记之前先整块重装 host autotools，
+        #   重装后再跑 fix_aclocal_wrapper + 探测，确保 tools 阶段被跳过后
+        #   share/aclocal 与 bin/ 都是自洽的。
         fix_aclocal_wrapper || true
 
         if macro_ok && probe_lt_init; then
           echo "✅ host autotools 自检通过（包装脚本正常、宏在、autoreconf 可展开 LT_INIT）"
-          exit 0
-        fi
-
-        echo "::warning::host autotools 自检未通过（aclocal 形态 / 宏缺失 / LT_INIT 无法展开），强制重装 host autotools"
-        rm -rf build_dir/host/libtool-* build_dir/host/autoconf-* build_dir/host/automake-* build_dir/host/m4-*
-        rm -f staging_dir/host/stamp/.libtool_installed \
-              staging_dir/host/stamp/.autoconf_installed \
-              staging_dir/host/stamp/.automake_installed \
-              staging_dir/host/stamp/.m4_installed
-        rm -f "$M4DIR"/libtool.m4 "$M4DIR"/lt*.m4
-        # 注意：`make tools/libtool/install` 这种单工具 install 目标在顶层**不存在**。
-        # toplevel.mk 只有 `%::` 转发，tools/Makefile 只生成 $(curdir)/install
-        # 与 $(curdir)/<name>/compile，所以 run 49097511267 报
-        #   make[1]: *** No rule to make target 'tools/libtool/install'
-        # 正确做法是走 `make tools/install`：未被清掉的工具靠 stamp 直接跳过，
-        # 只有上面刚 rm 掉的那几个会重编（约 3~6 分钟）。
-        if ! make tools/install -j"$(nproc)" V=s > /tmp/tools_reinstall.log 2>&1; then
-          echo "::warning::make tools/install 失败，末尾 40 行："
-          tail -40 /tmp/tools_reinstall.log || true
         else
-          echo "✅ tools/install 完成（$(grep -c '^make\[' /tmp/tools_reinstall.log || true) 条 make 记录）"
+          echo "::warning::host autotools 自检未通过（aclocal 形态 / 宏缺失 / LT_INIT 无法展开），强制重装 host autotools"
+          reinstall_host_autotools
         fi
-        fix_aclocal_wrapper || true
-
         if macro_ok && probe_lt_init; then
           echo "✅ 重装后 host autotools 可用（包装脚本正常、宏在、可展开 LT_INIT）"
         else
