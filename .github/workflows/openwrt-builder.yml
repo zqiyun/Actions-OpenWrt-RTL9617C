@@ -965,17 +965,51 @@ jobs:
       if: env.UPLOAD_RELEASE == 'true' && !cancelled()
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        KEEP: '3'
+        CURRENT_TAG: ${{ steps.tag.outputs.release_tag }}
       run: |
         echo "现有 release："
         gh release list --limit 100
         # 落文件再 while read：管道会进子 shell；且 `[ -z "$x" ] && continue`
         # 在 bash -e 下整条返回 1 会直接杀脚本，必须写成 if。
-        gh release list --limit 100 --json tagName,createdAt \
-          --jq 'sort_by(.createdAt) | reverse | .[3:] | .[].tagName' > /tmp/old-tags.txt
+        #
+        # 排序只认 tag 名（rtl9617c-YYYY.MM.DD-HHMM，字典序即时间序）。
+        # 千万别再用 sort_by(.createdAt)：刚建出来的 release 这个字段可能还没回填
+        # （返回 null），null 被排到「最旧」那一端，于是「保留最新 KEEP 个」反手
+        # 把本次刚发布的删掉 —— run 49099352090（2026-12-13 19:40 那次）就是这样
+        # 自己删了自己：构建成功，Release 却在 3 秒内消失。
+        gh release list --limit 100 --json tagName \
+          --jq "[.[].tagName] | sort | reverse | .[${KEEP}:] | .[]" > /tmp/old-tags.txt
+        # 双保险：无论排序出什么，本次发布的 tag 一律跳过
         while IFS= read -r tag; do
           if [ -z "$tag" ]; then
+            continue
+          fi
+          if [ "$tag" = "$CURRENT_TAG" ]; then
+            echo "跳过本次发布的 release: $tag"
             continue
           fi
           echo "删除旧 release: $tag"
           gh release delete "$tag" --yes --cleanup-tag || echo "警告：$tag 删除失败，跳过"
         done < /tmp/old-tags.txt
+        echo "保留：$CURRENT_TAG 及最新 $((KEEP - 1)) 个历史 release"
+
+    # 收尾自检：清理步骤曾经误删刚发布的 release（见上一条注释），
+    # 这里正面确认本次 tag 还在、且两个 .itb 都在，缺一个就报错，不再静默。
+    - name: Verify release assets
+      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        CURRENT_TAG: ${{ steps.tag.outputs.release_tag }}
+      run: |
+        gh release view "$CURRENT_TAG" --json assets --jq '.assets[].name' > /tmp/assets.txt \
+          || { echo "::error::release $CURRENT_TAG 不见了"; exit 1; }
+        echo "--- release $CURRENT_TAG 资产 ---"
+        cat /tmp/assets.txt
+        for pat in sysupgrade.itb initramfs-recovery.itb; do
+          if ! grep -q "$pat" /tmp/assets.txt; then
+            echo "::error::release 里没有 *${pat}"
+            exit 1
+          fi
+        done
+        echo "✅ release 产物齐全（sysupgrade + initramfs-recovery）"
