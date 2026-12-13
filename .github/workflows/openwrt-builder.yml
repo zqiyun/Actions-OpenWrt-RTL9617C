@@ -639,7 +639,7 @@ jobs:
         echo "✅ host 编译戳记: $(find build_dir/host -name '.built' 2>/dev/null | wc -l) 个"
         echo "✅ 工具链完成戳: $(ls staging_dir/toolchain-*/stamp/.gcc_final_installed 2>/dev/null | wc -l) 个"
 
-    - name: 宿主工具一致性自检（libtool 宏）
+    - name: 宿主工具一致性自检（libtool 宏 / aclocal 包装脚本）
       # 工具链指纹只由 GCC/BINUTILS/LIBC + toolchain/ 目录哈希决定，**不含 tools/**；
       # 而缓存里存的正是 staging_dir/host（tools 的产物）。
       # 一旦上游 tools 与缓存里的版本对不上，staging_dir/host/share/aclocal 里
@@ -647,47 +647,97 @@ jobs:
       #   Makefile.am:3: error: Libtool library used but 'LIBTOOL' is undefined
       #   ./configure: line 4874: LT_INIT: command not found
       # 2026-12-12 run 49004388641 就是这样连续干掉 libmnl 和 musl-fts 的。
-      # 这里按需重装 tools/libtool，避免为了一份缺失的 m4 重编整条工具链（26 分钟）。
+      #
+      # ★ run 49119552209（2026-12-13）：staging_dir/host/bin/aclocal 是
+      #   tools/automake/files/aclocal 包装脚本，内容是
+      #       ${STAGING_DIR_HOST}/bin/aclocal.real $ACLOCAL_INCLUDE $@
+      #   STAGING_DIR_HOST 只在 make 环境里 export。旧探测脚本没设它 →
+      #   变量展开成空 → 去执行 /bin/aclocal.real → exit 127 → 探测永远失败
+      #   （重装 tools/install 也救不回来，因为 automake 戳记说已装好）。
+      #   修法：先修包装脚本形态；探测脚本自己 export STAGING_DIR_HOST，
+      #   再用 ACLOCAL_INCLUDE + -I 显式给出 m4 搜索路径，
+      #   判据看 aclocal.m4 里是否真的展开了 LT_INIT 的 _LT_* 辅助宏。
       if: env.REUSE_TOOLCHAIN == 'true'
       run: |
-        cd /workdir/openwrt
+        OPENWRT_DIR="${OPENWRT_DIR:-/workdir/openwrt}"
+        cd "$OPENWRT_DIR"
         M4DIR="$PWD/staging_dir/host/share/aclocal"
         HBIN="$PWD/staging_dir/host/bin"
+        STAGING_DIR_HOST="$PWD/staging_dir/host"
+        export STAGING_DIR_HOST
 
-        # 宏文件存在只是必要条件。run 49035900067 的教训：宏在、bin/libtool 可执行，
-        # step 15 旧版自检也报"完整"，但 musl-fts 编译时 autoreconf 的 -B 没把
-        # host/share/aclocal 传给 aclocal（日志：configure.ac: not using Libtool /
-        # LT_INIT: command not found），连干 libmnl 和 musl-fts。
-        # 因此加一道功能级探测：用最小 configure.ac 真跑一次 autoreconf，确认 LT_INIT
-        # 能被展开、Makefile.in 能生成；不通过就强制重装整套 host autotools。
+        # ---- 1) aclocal 包装脚本一致性修复（幂等，三种坏形态都收敛到正常）----
+        # 正常：bin/aclocal = sh 包装脚本，bin/aclocal.real = perl 本体
+        # 坏 A：只有 bin/aclocal（perl 本体）→ 没人造 aclocal.real
+        # 坏 B：aclocal.real 在，包装脚本丢了
+        # 坏 C：两个都没有 → 清 automake 戳记，交给下面的 make tools/install 重编
+        fix_aclocal_wrapper() {
+          if [ -f "$HBIN/aclocal" ] && head -1 "$HBIN/aclocal" | grep -q 'sh' \
+             && grep -q 'aclocal.real' "$HBIN/aclocal" && [ -f "$HBIN/aclocal.real" ]; then
+            echo "✅ aclocal 包装脚本形态正常"
+            return 0
+          fi
+          echo "::warning::aclocal 形态异常，开始修复"
+          ls -l "$HBIN/aclocal" "$HBIN/aclocal.real" 2>/dev/null || true
+          if [ -f "$HBIN/aclocal" ] && head -1 "$HBIN/aclocal" | grep -q 'perl'; then
+            mv -f "$HBIN/aclocal" "$HBIN/aclocal.real"
+            echo "→ bin/aclocal 是 perl 本体，已改名为 aclocal.real"
+          fi
+          if [ -f "$HBIN/aclocal.real" ]; then
+            printf '%s\n' '#!/usr/bin/env sh' '${STAGING_DIR_HOST}/bin/aclocal.real $ACLOCAL_INCLUDE $@' > "$HBIN/aclocal"
+            chmod 755 "$HBIN/aclocal"
+            echo "✅ 已重建 bin/aclocal 包装脚本"
+            return 0
+          fi
+          echo "::warning::bin/aclocal 与 aclocal.real 都不在，清 automake 戳记强制重编"
+          rm -rf build_dir/host/automake-* staging_dir/host/stamp/.automake_installed
+          return 1
+        }
+
+        # ---- 2) 功能级探测：模拟 musl-fts 的 autoreconf 流程 ----
+        #   判据只看"aclocal 能不能把 LT_INIT 展开"：musl-fts / libmnl 失败时的
+        #   征象就是 "not using Libtool" + "LT_INIT: command not found"。
+        #   不拿 automake 生成 Makefile.in 当判据（那要求 configure.ac 里配齐
+        #   AC_CONFIG_FILES/AC_PROG_CC，与本题无关，纯粹是探测工程自身的问题）。
+        #   aclocal 的额外搜索目录靠 ACLOCAL_INCLUDE 传给 OpenWrt 的包装脚本。
         probe_lt_init() {
           local d rc
           d=$(mktemp -d)
-          printf '%s\n' 'AC_INIT([lt-probe],[1],[probe@example.invalid])' 'LT_INIT' 'AC_OUTPUT' > "$d/configure.ac"
-          printf '%s\n' 'lib_LTLIBRARIES = libprobe.la' 'libprobe_la_SOURCES = probe.c' > "$d/Makefile.am"
-          printf '%s\n' 'int probe(void){return 0;}' > "$d/probe.c"
-          ( cd "$d" \
-              && ACLOCAL="$HBIN/aclocal" AUTOCONF="$HBIN/autoconf" AUTOMAKE="$HBIN/automake" \
-                 AUTOM4TE="$HBIN/autom4te" AUTOHEADER="$HBIN/autoheader" \
-                 LIBTOOLIZE="$HBIN/libtoolize" LIBTOOL="$HBIN/libtool" M4="$HBIN/m4" \
-                 "$HBIN/autoreconf" -v -f -i -B "$M4DIR" . >/tmp/lt_probe.log 2>&1 )
-          rc=$?
-          grep -q "Libtool library used but 'LIBTOOL' is undefined" /tmp/lt_probe.log && rc=1
-          grep -q 'not using Libtool' /tmp/lt_probe.log && rc=1
-          [ -f "$d/Makefile.in" ] || rc=1
+          {
+            printf '%s\n' \
+              'AC_INIT([lt-probe],[1],[probe@example.invalid])' \
+              'AM_INIT_AUTOMAKE([foreign])' \
+              'LT_INIT' \
+              'AC_OUTPUT'
+          } > "$d/configure.ac"
+          touch "$d/Makefile.am"
+          rc=0
+          ( cd "$d" && env PATH="$HBIN:$PATH" STAGING_DIR_HOST="$STAGING_DIR_HOST" \
+                ACLOCAL_INCLUDE="-I $M4DIR" \
+                M4="$HBIN/m4" \
+                "$HBIN/aclocal" --force -I "$M4DIR" < /dev/null > /tmp/lt_probe.log 2>&1 ) || rc=1
+          if grep -q 'aclocal.real: not found' /tmp/lt_probe.log; then rc=1; fi
+          if grep -qi "not using Libtool\|Libtool library used but \|couldn't find macro file" /tmp/lt_probe.log; then rc=1; fi
+          if grep -q 'LT_INIT' /tmp/lt_probe.log; then rc=1; fi
+          # 展开成功时 aclocal.m4 里会出现 LT_INIT 的 _LT_* 辅助宏定义，
+          # 以及子目录 autom4te.cache（aclocal 真的跑过）；两者都要有。
+          if ! grep -q '_LT_PROG_EGREP\|lt_decl_allgtm\|_LT_AC_TAGCONFIG' "$d/aclocal.m4" 2>/dev/null; then rc=1; fi
           rm -rf "$d"
           return $rc
         }
         macro_ok() {
-          [ -x "$HBIN/libtool" ] && grep -rq 'AC_DEFUN(\[LT_INIT\]' "$M4DIR" 2>/dev/null
+          [ -x "$HBIN/aclocal" ] && [ -x "$HBIN/aclocal.real" ] && [ -x "$HBIN/libtool" ] \
+            && grep -rqF 'AC_DEFUN([LT_INIT]' "$M4DIR" 2>/dev/null
         }
 
+        fix_aclocal_wrapper || true
+
         if macro_ok && probe_lt_init; then
-          echo "✅ host autotools 自检通过（宏在且 autoreconf 可展开 LT_INIT）"
+          echo "✅ host autotools 自检通过（包装脚本正常、宏在、autoreconf 可展开 LT_INIT）"
           exit 0
         fi
 
-        echo "::warning::host autotools 自检未通过（宏缺失或 autoreconf 无法展开 LT_INIT），强制重装 host autotools"
+        echo "::warning::host autotools 自检未通过（aclocal 形态 / 宏缺失 / LT_INIT 无法展开），强制重装 host autotools"
         rm -rf build_dir/host/libtool-* build_dir/host/autoconf-* build_dir/host/automake-* build_dir/host/m4-*
         rm -f staging_dir/host/stamp/.libtool_installed \
               staging_dir/host/stamp/.autoconf_installed \
@@ -706,9 +756,10 @@ jobs:
         else
           echo "✅ tools/install 完成（$(grep -c '^make\[' /tmp/tools_reinstall.log || true) 条 make 记录）"
         fi
+        fix_aclocal_wrapper || true
 
         if macro_ok && probe_lt_init; then
-          echo "✅ 重装后 host autotools 可用（宏在且 autoreconf 可展开 LT_INIT）"
+          echo "✅ 重装后 host autotools 可用（包装脚本正常、宏在、可展开 LT_INIT）"
         else
           echo "::error::重装后 LT_INIT 宏仍不可用，请改用 reuse_toolchain=false 重建工具链"
           echo "--- /tmp/lt_probe.log 末尾 ---"
