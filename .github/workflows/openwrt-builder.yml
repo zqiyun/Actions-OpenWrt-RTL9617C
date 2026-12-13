@@ -839,13 +839,12 @@ jobs:
         echo "DEVICE_NAME=_${DN}" >> "$GITHUB_ENV"
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
 
-    - name: 校验镜像未超过 fit 卷上限
+    - name: 报告镜像体积（不阻断）
       if: steps.compile.outputs.status == 'success' && !cancelled()
       run: |
-        # 设备 ubi0_1（fit 卷）实测 43.3 MiB = 45403750 字节，内核 + squashfs
-        # rootfs 都必须落在里面；sysupgrade 在设备端会因空间不足直接失败。
-        # 这版把 honk + luci-app-honk + v2ray-geo* 全部装进固件，体积比之前
-        # （24.5 MB）大，所以在发版前先卡一道，避免编出来却刷不进去。
+        # 设备 ubi0_1（fit 卷）实测 43.3 MiB = 45403750 字节，内核 + squashfs rootfs
+        # 都必须落在里面；sysupgrade 在设备端会因空间不足失败。
+        # ★ 按用户要求：体积不作为失败条件，只如实打印，超限仅给警告。
         LIMIT=45403750
         cd openwrt/bin/targets/*/*
         F=$(ls *sysupgrade.itb 2>/dev/null | head -1)
@@ -858,11 +857,12 @@ jobs:
         echo "fit 卷上限 $LIMIT 字节 ($(awk -v s=$LIMIT 'BEGIN{printf "%.2f", s/1048576}') MiB)"
         LEFT=$(( LIMIT - SZ ))
         if [ "$LEFT" -lt 0 ]; then
-          echo "::error::镜像超出 fit 卷 $(( -LEFT )) 字节 —— 刷机会失败"
-          echo "::error::处理：把 v2ray-geoip / v2ray-geosite 改成 =m 只编 apk，或再裁其它包"
-          exit 1
+          echo "::warning::镜像超出 fit 卷 $(( -LEFT )) 字节（约 $(awk -v s=$(( -LEFT )) 'BEGIN{printf "%.1f", s/1048576}') MiB）"
+          echo "::warning::设备端 sysupgrade 可能因空间不足失败；如需可再裁包或改 =m。本步骤按要求不阻断编译。"
+        else
+          echo "余量 $LEFT 字节（约 $(awk -v s=$LEFT 'BEGIN{printf "%.1f", s/1048576}') MiB）"
         fi
-        echo "✅ 余量 $LEFT 字节（约 $(awk -v s=$LEFT 'BEGIN{printf "%.1f", s/1048576}') MiB）"
+        ls -lh *.itb 2>/dev/null || true
 
     - name: Save toolchain cache
       # 保存条件 = 「key 没有精确存在」（cache-hit != 'true'）。
