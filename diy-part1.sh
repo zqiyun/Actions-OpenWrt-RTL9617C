@@ -49,68 +49,15 @@ clone() {  # clone <url> <dir> [branch]
 }
 
 # ---------------------------------------------------------
-# FTTR feeds（设备：天邑 TYFZA1 / RTL9617C）
+# FTTR —— 2026-12-13 按用户要求整套移除
 #
-# 1) fengUi/PonWRT-TYFZA1-FTTR：只保留 tyfza1-fttr-olt（当前默认关闭，
-#    留着方便切换）。它与下面两个包都会装 luci-app-fttr.json，不能同时开；
-#    其余 4 个目录要么不是独立 OpenWrt 包，要么与新 feed 同名，全部清掉。
-# 2) LazuliKao/openwrt-fttr @ feat/tianyi-tyfza1：Rust 后端 + TYFZA1 FPGA 驱动
-# 3) crysister/luci-app-rtl9617c-fttr @ package：配套 LuCI 控制中心
-# 这两个分支正是 crysister/rtl9617c-packages 里的子模块指向版本。
+# 原来这里会拉三个仓库并以 src-link 注入 feeds：
+#   fengUi/PonWRT-TYFZA1-FTTR   （tyfza1-fttr-olt，默认已关）
+#   LazuliKao/openwrt-fttr      （Rust 后端 fttr + TYFZA1 FPGA 驱动）
+#   crysister/luci-app-rtl9617c-fttr（LuCI 控制中心）
+# 现在全部删除：不注入 feed、不装包、.config 里也是 not set。
+# 想恢复的话从 git 历史里取回本段即可（commit 见 README）。
 # ---------------------------------------------------------
-FTTR_FEED="${GITHUB_WORKSPACE:-$PWD}/fttr-feed"
-if [ ! -d "$FTTR_FEED" ]; then
-  if ! clone https://github.com/fengUi/PonWRT-TYFZA1-FTTR.git "$FTTR_FEED" main; then
-    echo "::error::FTTR feed 源码拉取失败"
-    exit 1
-  fi
-fi
-if [ -d "$FTTR_FEED/fttr" ]; then
-  rm -rf "$FTTR_FEED/fttr/luci-app-fttr-src" \
-         "$FTTR_FEED/fttr/tyfza1-fttr-ni" \
-         "$FTTR_FEED/fttr/luci-app-fttr" \
-         "$FTTR_FEED/fttr/openwrt-fttr"
-  if ! grep -q 'src-link fttr ' feeds.conf.default; then
-    echo "src-link fttr $FTTR_FEED/fttr" >> feeds.conf.default
-    echo "✅ 已追加 FTTR feed: $FTTR_FEED/fttr"
-  fi
-  echo "   FTTR 可用包: $(find "$FTTR_FEED/fttr" -mindepth 1 -maxdepth 1 -type d -printf '%f ' 2>/dev/null)"
-else
-  echo "::error::$FTTR_FEED/fttr 不存在，FTTR feed 未添加"
-  exit 1
-fi
-
-FTTR_CORE_FEED="${GITHUB_WORKSPACE:-$PWD}/fttr_core-feed"
-# 上游 rtl9617c-packages 已把 openwrt-fttr 子模块分支从 feat/tianyi-tyfza1
-# 切到 main（TYFZA1 优化已合入 main 并带安全加固），这里跟随保持一致。
-if ! clone https://github.com/LazuliKao/openwrt-fttr.git "$FTTR_CORE_FEED" main; then
-  echo "::error::openwrt-fttr (main) 拉取失败"
-  exit 1
-fi
-if [ -f "$FTTR_CORE_FEED/fttr/Makefile" ] && [ -f "$FTTR_CORE_FEED/tyfza1-cane-fpga/Makefile" ]; then
-  if ! grep -q 'src-link fttr_core ' feeds.conf.default; then
-    echo "src-link fttr_core $FTTR_CORE_FEED" >> feeds.conf.default
-    echo "✅ 已追加 FTTR core feed: $FTTR_CORE_FEED"
-  fi
-else
-  echo "::error::openwrt-fttr 缺少 fttr/Makefile 或 tyfza1-cane-fpga/Makefile"
-  exit 1
-fi
-
-FTTR_LUCI_FEED="${GITHUB_WORKSPACE:-$PWD}/fttr_luci-feed"
-if ! clone https://github.com/crysister/luci-app-rtl9617c-fttr.git "$FTTR_LUCI_FEED" package; then
-  echo "::error::luci-app-rtl9617c-fttr (package) 拉取失败"
-  exit 1
-fi
-if [ -f "$FTTR_LUCI_FEED/Makefile" ]; then
-  if ! grep -q 'src-link fttr_luci ' feeds.conf.default; then
-    echo "src-link fttr_luci $FTTR_LUCI_FEED" >> feeds.conf.default
-    echo "✅ 已追加 FTTR LuCI feed: $FTTR_LUCI_FEED"
-  fi
-else
-  echo "::error::$FTTR_LUCI_FEED/Makefile 不存在"
-  exit 1
-fi
 
 # ---------------------------------------------------------
 # IPK/APK 安装器 feed（dhxdltx/IPK-installer）
@@ -298,201 +245,53 @@ fi
 # ---------------------------------------------------------
 # honk（daeuniverse 的 eBPF 透明代理，dae 的 Rust 重写）
 #
-# 两种 feed 接法的区别：本脚本里其它 feed 都是标准布局（包目录直接在 feed 根下），
-# 而 honk 的 Makefile 不做 PKG_SOURCE 下载，Build/Prepare 直接 CP 同级的 src/
-# 目录，所以除了 clone feed 还要在 honk/ 里再 clone 一次上游源码，否则
-# 编译时报 "the source tree is missing at .../honk/src"。
+# 用的是 kenzok8/openwrt-honk 的「预编译核心」feed，两个包：
+#   honk/           Build/Compile 为空：下载 honk-core-<commit>-aarch64.tar.gz，
+#                   校验 SHA256 后把 core 二进制 + init 脚本 + 默认 dae 配置打包
+#   luci-app-honk/  Doona 面板（静态资源 + rpcd 后端 + 中文 lmo），PKGARCH:=all
 #
-# ⚠ 体积：honk-core 是静态链接的 Rust + BoringSSL + 内嵌 doona UI，
-#   apk 压缩后约 16MB、装完约 30MB 逻辑，xz 压进 squashfs 后约 8MB。
-#   实测本机型刷机后布局（2026-12-12 从设备确认）：
-#     ubi0_0 factory  124 KiB
-#     ubi0_1 fit      43.3 MiB  ← kernel + squashfs rootfs，当前固件已占满
-#     ubi0_2 rootfs_data 189.0 MiB ← 可写 overlay，装包空间充裕
-#   所以压力在 fit 卷：已裁掉 frpc/zerotier/homeproxy(sing-box)/gecoosac/
-#   filebrowser/squishybird，释放约 27MB 压缩空间，覆盖 BTF 增量。
-#   honk 本体最终走 fallback —— .config 里 honk/luci-app-honk/v2ray-geo* 是
-#   =m（只编 apk 不进固件），workflow 把它收进固件产物的 offline/ 目录，
-#   刷机后 apk add 装到 189MB 的 rootfs_data。内核侧 veth/cls_bpf/BTF
-#   仍必须 =y 进固件，那是 honk 的运行时前提。
+# 为什么不用 daeuniverse 源码版：
+#   源码版要 nightly rust + bpf-linker + cmake 编 BoringSSL，CI 里编 40~60 分钟，
+#   而且 rustc/bpf-linker/LLVM 三者版本必须严格对齐（历史上 run 48974727052、
+#   49003081826 都是栽在这条链上）。预编译版把这段整个省掉，构建几分钟完成，
+#   固件里拿到的就是同一份 upstream core 二进制。
+#
+# 体积（实测）：core tar.gz 13 MB → squashfs 后约 8~9 MB；Doona 资源约 1.5 MB；
+#   geo 数据约 3.5 MB。fit 卷 43.3 MiB，装得下（详见 configs 第 12 节注释）。
+#
+# 注：kenzok8 的 Makefile **没有** +vmlinux-btf 依赖，它认的是内核自带 BTF
+#   （/sys/kernel/btf/vmlinux），与本 config 的 CONFIG_KERNEL_DEBUG_INFO_BTF=y
+#   一致，不需要再做依赖名替换。
 # ---------------------------------------------------------
 ADD_HONK=true
-HONK_FEED_REPO=https://github.com/daeuniverse/openwrt-packages.git
-HONK_SRC_REPO=https://github.com/daeuniverse/honk.git
-HONK_TAG=v0.1.0-beta.7
+HONK_FEED_REPO=https://github.com/kenzok8/openwrt-honk.git
 
 if [ "$ADD_HONK" = "true" ]; then
   HONK_FEED="${GITHUB_WORKSPACE:-$PWD}/honk-feed"
-  if [ ! -d "$HONK_FEED" ]; then
-    if ! clone "$HONK_FEED_REPO" "$HONK_FEED" main; then
-      echo "::error::honk feed 拉取失败"
+  if ! clone "$HONK_FEED_REPO" "$HONK_FEED" main; then
+    echo "::error::honk feed 拉取失败"
+    exit 1
+  fi
+
+  for d in honk luci-app-honk; do
+    if [ ! -f "$HONK_FEED/$d/Makefile" ]; then
+      echo "::error::$HONK_FEED/$d/Makefile 不存在，feed 结构可能变了"
       exit 1
     fi
-  fi
-  if [ ! -f "$HONK_FEED/honk/Makefile" ] || [ ! -f "$HONK_FEED/luci-app-honk/Makefile" ]; then
-    echo "::error::$HONK_FEED 里没有 honk/ 或 luci-app-honk/，feed 结构可能变了"
-    exit 1
-  fi
+  done
 
-  if [ ! -d "$HONK_FEED/honk/src" ]; then
-    echo "--- git clone $HONK_SRC_REPO ($HONK_TAG) -> honk/src ---"
-    git clone --depth 1 -b "$HONK_TAG" "$HONK_SRC_REPO" "$HONK_FEED/honk/src" 2>&1 | tail -3
-  fi
-  if [ ! -f "$HONK_FEED/honk/src/Cargo.toml" ]; then
-    echo "::error::honk 源码没拉到（$HONK_FEED/honk/src/Cargo.toml 不存在）"
-    exit 1
+  # Doona 面板的静态资源 tar.gz 由 feed 自己的 PKG_SOURCE 提供，
+  # 但 Build/Prepare 里要对 po 做 po2lmo，需要 luci-base/host（已由
+  # PKG_BUILD_DEPENDS 声明，make 会自动编 host 端 luci-base）。
+
+  if ! grep -q 'src-link honk_feed ' feeds.conf.default; then
+    echo "src-link honk_feed $HONK_FEED" >> feeds.conf.default
+    echo "✅ 已追加 honk feed: honk_feed ($HONK_FEED)"
   fi
 
-  # 内核侧依赖改写：
-  # honk 的 DEPENDS 写死 +vmlinux-btf，那是给「内核不带 BTF 的官方 OpenWrt」
-  # 用的分离 blob 包（编译时必须传 VMLINUX_BTF_SRC，指向与本机 uname -r
-  # 精确匹配的 BTF 文件，我们手上没有）。
-  # ImmortalWrt 这套树我们直接让内核自带 BTF（.config 里
-  # CONFIG_KERNEL_DEBUG_INFO_BTF=y → 运行时 /sys/kernel/btf/vmlinux），
-  # 所以把依赖换成 feed 里的空壳包 vmlinux-btf-builtin（PROVIDES @vmlinux-btf）。
-  sed -i 's/+vmlinux-btf /+vmlinux-btf-builtin /' "$HONK_FEED/honk/Makefile"
-  if ! grep -q '+vmlinux-btf-builtin ' "$HONK_FEED/honk/Makefile"; then
-    echo "::error::honk Makefile 的 vmlinux-btf 依赖替换失败（上游 DEPENDS 变了？）"
-    exit 1
-  fi
-
-  if ! grep -q 'src-link daeuniverse ' feeds.conf.default; then
-    echo "src-link daeuniverse $HONK_FEED" >> feeds.conf.default
-    echo "✅ 已追加 honk feed: daeuniverse ($HONK_FEED)"
-  fi
-
-  # honk 是 Rust + eBPF(nightly) 项目，构建环境必须在 make 之前就位。
-  # 工具链版本一律从 honk 仓库自带的 rust-toolchain.toml 读，不写死。
-  tc_of() { sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$1" 2>/dev/null | head -1; }
-  TC_MAIN="$(tc_of "$HONK_FEED/honk/src/rust-toolchain.toml")"
-  TC_EBPF="$(tc_of "$HONK_FEED/honk/src/crates/honk-ebpf/rust-toolchain.toml")"
-  echo "   honk 工具链: main=${TC_MAIN:-<默认>} ebpf=${TC_EBPF:-<未读到>}"
-
-  # 工具链被抢占的修正（run 48974727052 实测暴露）：
-  # OpenWrt 的 feeds/packages/lang/rust 会把 host rustc 1.96.1 装进
-  # staging_dir/host/bin，而 make 给 recipe 的 PATH 把该目录排在前头，于是
-  # rustup 装的 1.100.0 形同摆设，honk 的 aya 0.16 直接拒绝：
-  #   error: rustc 1.96.1 is not supported ... aya@0.16.0 requires rustc 1.98.0
-  #
-  # 补丁位置很关键：不能写在 honk/Makefile 的 Build/Compile 里。OpenWrt 的
-  # package.mk 会让 recipe 走两次展开，$$HOME 第一次变 $HOME、第二次把 $H
-  # 当变量吃掉，实测生成 PATH="OME/.cargo/bin:ATH"，连 sh 都找不到
-  # （run 48983654649: bash: sh: command not found / Error 127）。
-  # 所以改在 build.sh 里设：它只经 shell 一层，$HOME 正常展开。
-  #
-  # RUSTUP_TOOLCHAIN 只影响主程序；build.rs 编 eBPF 用的是 `cargo +<nightly>`，
-  # 命令行 +toolchain 的优先级高于该环境变量，eBPF 仍走 nightly + rust-src。
-  if ! grep -q 'honk-diy-rust-path' "$HONK_FEED/honk/build.sh"; then
-    python3 - "$HONK_FEED/honk/build.sh" "${TC_MAIN:-1.100.0}" <<'PATCH_HONK_RUST'
-import io, sys
-
-path, tc = sys.argv[1], sys.argv[2]
-src = io.open(path, encoding='utf-8').read()
-
-anchor = 'set -eu\n'
-inject = (
-    'set -eu\n'
-    '\n'
-    '# honk-diy-rust-path: OpenWrt 的 host rustc 在 staging_dir/host/bin，\n'
-    '# 排在 PATH 前面会遮蔽 rustup 装的主工具链，这里前置之。\n'
-    'HONK_HOME="${HOME:-/home/runner}"\n'
-    'PATH="${HONK_HOME}/.cargo/bin:${PATH}"\n'
-    'export PATH\n'
-    'CARGO_HOME="${HONK_HOME}/.cargo"\n'
-    'export CARGO_HOME\n'
-    'RUSTUP_HOME="${HONK_HOME}/.rustup"\n'
-    'export RUSTUP_HOME\n'
-    'RUSTUP_TOOLCHAIN="%s"\n'
-    'export RUSTUP_TOOLCHAIN\n'
-    'echo "honk: rustc=$(command -v rustc) ($(rustc --version 2>&1 | head -1))"\n'
-) % tc
-
-if anchor not in src:
-    sys.exit('build.sh 里找不到 "set -eu" 锚点，无法注入工具链环境')
-
-src = src.replace(anchor, inject, 1)
-io.open(path, 'w', encoding='utf-8').write(src)
-PATCH_HONK_RUST
-  fi
-  if ! grep -q 'honk-diy-rust-path' "$HONK_FEED/honk/build.sh"; then
-    echo "::error::honk build.sh 的工具链前置补丁没打上（上游 build.sh 结构变了？）"
-    exit 1
-  fi
-
-  if command -v rustup >/dev/null 2>&1; then
-    [ -n "$TC_MAIN" ] && rustup toolchain install "$TC_MAIN" --profile minimal 2>&1 | tail -2
-    if [ -n "$TC_EBPF" ]; then
-      # eBPF 对象要用 nightly 的 rust-src，llvm-tools 供 objcopy 之类使用
-      rustup toolchain install "$TC_EBPF" --profile minimal \
-        --component rust-src --component llvm-tools 2>&1 | tail -2
-    else
-      echo "::warning::没读到 honk-ebpf 的 nightly 工具链，eBPF 对象可能编不出来"
-    fi
-    # honk 用 `cargo build --target <arch>-unknown-linux-musl` 交叉编译，
-    # 主工具链得先装好对应 target 的 std
-    if [ -n "$TC_MAIN" ]; then
-      rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl \
-        --toolchain "$TC_MAIN" 2>&1 | tail -2
-    fi
-  else
-    echo "::error::runner 上没有 rustup，honk 无法构建"
-    exit 1
-  fi
-
-  # bpf-linker：eBPF 链接器。用预编译二进制，避免现场编 LLVM 后端（很慢）。
-  # 版本必须与 honk 钉的 nightly 所用 LLVM 匹配，否则 bpf-linker 读 rustc
-  # 产出的 bitcode 会失败（run 48991250781 实测）：
-  #   = note: ERROR llvm: Invalid record
-  #          Error: failure linking module .../honk_ebpf.*.rcgu.o
-  # 所以版本与哈希一律从 honk 仓库的 .github/ci/pins.env 读取（与官方 CI
-  # 同源），不写死 —— 之前写死 0.10.4，而 v0.1.0-beta.7 钉的是 0.11.0。
-  BPF_PINS="$HONK_FEED/honk/src/.github/ci/pins.env"
-  BPF_LINKER_VER=""
-  BPF_LINKER_SHA=""
-  if [ -f "$BPF_PINS" ]; then
-    BPF_LINKER_VER="$(sed -n 's/^BPF_LINKER_VERSION=//p' "$BPF_PINS" | tr -d '\r' | head -1)"
-    BPF_LINKER_SHA="$(sed -n 's/^BPF_LINKER_SHA256=//p' "$BPF_PINS" | tr -d '\r' | head -1)"
-  fi
-  BPF_LINKER_VER="${BPF_LINKER_VER:-0.11.0}"
-  echo "   bpf-linker 目标版本: ${BPF_LINKER_VER}${BPF_LINKER_SHA:+ (有哈希)}"
-
-  # 已装但版本不符时也要重装（缓存/镜像里可能残留旧版本）
-  if ! bpf-linker --version 2>/dev/null | grep -qF "$BPF_LINKER_VER"; then
-    BPF_URL="https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VER}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
-    if ! curl -fsSL --retry 3 --retry-delay 5 -o /tmp/bpf-linker.tar.zst "$BPF_URL"; then
-      echo "::error::bpf-linker ${BPF_LINKER_VER} 下载失败"
-      exit 1
-    fi
-    if [ -n "$BPF_LINKER_SHA" ]; then
-      if ! echo "${BPF_LINKER_SHA}  /tmp/bpf-linker.tar.zst" | sha256sum -c - >/dev/null 2>&1; then
-        echo "::error::bpf-linker 压缩包 SHA256 与 pins.env 不符"
-        exit 1
-      fi
-    else
-      echo "::warning::pins.env 里没读到 BPF_LINKER_SHA256，跳过哈希校验"
-    fi
-    mkdir -p "$HOME/.cargo/bin"
-    if ! tar --zstd -xf /tmp/bpf-linker.tar.zst -C "$HOME/.cargo/bin"; then
-      echo "::error::bpf-linker 解包失败"
-      exit 1
-    fi
-    echo "✅ bpf-linker $(bpf-linker --version 2>&1 | head -1)"
-  else
-    echo "✅ bpf-linker 已就位: $(bpf-linker --version 2>&1 | head -1)"
-  fi
-  # 后续 make 步骤是新的 shell，必须显式把 cargo bin 目录带过去
-  if [ -n "${GITHUB_PATH:-}" ]; then
-    echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-  else
-    export PATH="$HOME/.cargo/bin:$PATH"
-  fi
-
-  # honk 的 BoringSSL / SQLite 走 CMake 构建，需要这些宿主工具
-  if command -v apt-get >/dev/null 2>&1; then
-    sudo apt-get update -qq >/dev/null 2>&1 || true
-    sudo apt-get install -y -qq --no-install-recommends \
-      cmake ninja-build pkg-config zstd perl 2>&1 | tail -2
-  fi
+  echo "   honk   版本: $(grep -m1 '^PKG_VERSION' "$HONK_FEED/honk/Makefile" | cut -d= -f2-)"
+  echo "   doona  版本: $(grep -m1 '^PKG_VERSION' "$HONK_FEED/luci-app-honk/Makefile" | cut -d= -f2-)"
+  echo "   核心归档: $(grep -m1 '^HONK_ASSET_AARCH64' "$HONK_FEED/honk/Makefile" | cut -d= -f2-)"
 fi
 
 # ---------------------------------------------------------

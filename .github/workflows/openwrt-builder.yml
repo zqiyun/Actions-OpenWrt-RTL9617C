@@ -825,6 +825,31 @@ jobs:
         echo "DEVICE_NAME=_${DN}" >> "$GITHUB_ENV"
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
 
+    - name: 校验镜像未超过 fit 卷上限
+      if: steps.compile.outputs.status == 'success' && !cancelled()
+      run: |
+        # 设备 ubi0_1（fit 卷）实测 43.3 MiB = 45403750 字节，内核 + squashfs
+        # rootfs 都必须落在里面；sysupgrade 在设备端会因空间不足直接失败。
+        # 这版把 honk + luci-app-honk + v2ray-geo* 全部装进固件，体积比之前
+        # （24.5 MB）大，所以在发版前先卡一道，避免编出来却刷不进去。
+        LIMIT=45403750
+        cd openwrt/bin/targets/*/*
+        F=$(ls *sysupgrade.itb 2>/dev/null | head -1)
+        if [ -z "$F" ]; then
+          echo "::error::没找到 sysupgrade.itb"
+          exit 1
+        fi
+        SZ=$(stat -c%s "$F")
+        echo "$F = $SZ 字节 ($(awk -v s=$SZ 'BEGIN{printf "%.2f", s/1048576}') MiB)"
+        echo "fit 卷上限 $LIMIT 字节 ($(awk -v s=$LIMIT 'BEGIN{printf "%.2f", s/1048576}') MiB)"
+        LEFT=$(( LIMIT - SZ ))
+        if [ "$LEFT" -lt 0 ]; then
+          echo "::error::镜像超出 fit 卷 $(( -LEFT )) 字节 —— 刷机会失败"
+          echo "::error::处理：把 v2ray-geoip / v2ray-geosite 改成 =m 只编 apk，或再裁其它包"
+          exit 1
+        fi
+        echo "✅ 余量 $LEFT 字节（约 $(awk -v s=$LEFT 'BEGIN{printf "%.1f", s/1048576}') MiB）"
+
     - name: Save toolchain cache
       # 保存条件 = 「key 没有精确存在」（cache-hit != 'true'）。
       #
@@ -875,89 +900,6 @@ jobs:
         echo "FIRMWARE=$PWD" >> "$GITHUB_ENV"
         echo "status=success" >> "$GITHUB_OUTPUT"
 
-    # ---------------------------------------------------------------
-    # fallback 的核心：固件编完落盘之后，再单独编 honk 的 apk。
-    #
-    # 为什么放在这个位置（而不是 make 之前）：
-    #   · honk 在 .config 里是「不选」。写 =m 的话 make world 会去编它，
-    #     它一旦编崩整个镜像就没了 —— run 49003081826 就是这么废的。
-    #   · 放到镜像编完之后，honk 出任何问题都只丢 apk、不丢固件，
-    #     而且此时工具链 / 内核 / staging_dir 全部就位，不会再踩
-    #     「单包编译时前置没准备好」那类坑（run 49003081826 的报错
-    #     就藏在 host 工具编译里，被 tail 截掉了）。
-    #
-    # 为什么要重新 defconfig：包没被选中时 make 不会生成
-    # package/feeds/daeuniverse/honk/compile 这个 target，必须先把
-    # 四个包写成 =m 再 defconfig，规则才存在。镜像已经生成，改 .config
-    # 不会影响固件。
-    # ---------------------------------------------------------------
-    - name: 编译 honk 离线包（不进固件）
-      id: honk
-      if: steps.organize.outputs.status == 'success' && !cancelled()
-      run: |
-        cd openwrt
-        for pkg in honk luci-app-honk v2ray-geoip v2ray-geosite; do
-          sed -i "/^CONFIG_PACKAGE_${pkg}=/d" .config
-          echo "CONFIG_PACKAGE_${pkg}=m" >> .config
-        done
-        make defconfig > /dev/null 2>&1 || true
-        grep -E "^CONFIG_PACKAGE_(honk|luci-app-honk|v2ray-geoip|v2ray-geosite)=" .config
-
-        LOG="$RUNNER_TEMP/honk-build.log"
-        if make package/feeds/daeuniverse/honk/compile -j$(nproc) V=s > "$LOG" 2>&1; then
-          echo "✅ honk apk 编译完成"
-          echo "status=success" >> "$GITHUB_OUTPUT"
-        else
-          echo "::warning::honk 编译失败 —— 固件仍然可用（内核侧 veth/cls_bpf/BTF 已带上），只是没 apk"
-          echo "status=fail" >> "$GITHUB_OUTPUT"
-          tail -150 "$LOG"
-        fi
-        echo "--- bin/packages 里的 honk / geo 产物 ---"
-        find bin/packages -maxdepth 3 \( -name 'honk*' -o -name 'v2ray-geo*' \) -print 2>/dev/null || true
-
-    - name: 保存 honk 编译日志
-      if: steps.honk.outputs.status == 'fail' && !cancelled()
-      uses: actions/upload-artifact@main
-      with:
-        name: honk-build-log
-        path: ${{ runner.temp }}/honk-build.log
-
-    # ---------------------------------------------------------------
-    # 把 honk 相关 apk 收进固件产物目录。
-    #
-    # 为什么不能直接装进固件：ubi0_1 fit 卷 43.3 MiB 装「内核 + squashfs」
-    # 且已占满，honk apk 压缩后 ~16 MB，塞进去镜像直接超容量刷不进去。
-    # 而 ubi0_2 rootfs_data 有 189 MiB 空闲 —— 刷机后 apk add 装到 overlay
-    # 就完事，内核侧的 veth / cls_bpf / BTF 已经随固件带上了。
-    #
-    # 产物落到 $FIRMWARE/offline/，和固件同目录一起进 artifact。
-    # 收不到包只警告不失败：固件本身是完整的、能刷。
-    # ---------------------------------------------------------------
-    - name: 收集 honk 离线安装包
-      if: steps.organize.outputs.status == 'success' && !cancelled()
-      run: |
-        cd "$GITHUB_WORKSPACE/openwrt/bin"
-        OUT="$FIRMWARE/offline"
-        mkdir -p "$OUT"
-        n=0
-        for pat in 'honk-*' 'luci-app-honk-*' 'luci-i18n-honk-*' 'v2ray-geoip-*' 'v2ray-geosite-*'; do
-          for f in packages/*/*/$pat.apk packages/*/*/$pat.ipk; do
-            [ -f "$f" ] || continue
-            cp -f "$f" "$OUT/"
-            n=$((n+1))
-          done
-        done
-        echo "收集到 ${n} 个离线包："
-        ls -lh "$OUT"
-        if [ "$n" -eq 0 ]; then
-          echo "::warning::没收到 honk 离线包（见「编译 honk 离线包」那步的日志）——固件本身不受影响"
-        else
-          # 不能叫 SHA256SUMS：固件根目录已有 sha256sums，GitHub release
-          # asset 名大小写不敏感，softprops 会把两者当同一个资产，走
-          # update-a-release-asset 时找不到 id 报 404（run 49021081818）。
-          ( cd "$OUT" && sha256sum ./* > offline-SHA256SUMS.txt )
-        fi
-
     - name: Upload firmware directory
       uses: actions/upload-artifact@main
       if: steps.organize.outputs.status == 'success' && !cancelled()
@@ -988,10 +930,10 @@ jobs:
       with:
         tag_name: ${{ steps.tag.outputs.release_tag }}
         body_path: release.txt
-        # 两段 glob：固件本体 + offline/ 里的 honk 离线包（单行 glob 不会递归）
+        # honk / luci-app-honk / v2ray-geo* 现在都 =y 进固件，
+        # 不再有 offline/ 目录，只传固件本体。
         files: |
           ${{ env.FIRMWARE }}/*
-          ${{ env.FIRMWARE }}/offline/*
 
     - name: Delete workflow runs
       if: (!cancelled())

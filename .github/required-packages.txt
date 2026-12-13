@@ -137,15 +137,16 @@ librt
 kmod-ovpn-backports
 
 # ---------------------------------------------------------------
-# FTTR 插件（设备：天邑 TYFZA1 / RTL9617C）
-# 后端 LazuliKao/openwrt-fttr @ feat/tianyi-tyfza1
-# 界面 crysister/luci-app-rtl9617c-fttr @ package
+# FTTR —— 2026-12-13 按用户要求整套移除
+# feed 不再注入（diy-part1.sh 的 FTTR 段已删），这里做反向校验：
+# 任何一项被 defconfig 意外拉回都算失败。
 # ---------------------------------------------------------------
-openwrt-fttr
-luci-app-fttr
-kmod-tyfza1-cane-fpga
-squashfs-tools-unsquashfs
+!openwrt-fttr
+!luci-app-fttr
+!luci-i18n-fttr-zh-cn
+!kmod-tyfza1-cane-fpga
 !tyfza1-fttr-olt
+!squashfs-tools-unsquashfs
 
 # ---------------------------------------------------------------
 # RTL9617C 原生 FXS 电话口 + H.248 语音网关（TYFZA1 现已可用）
@@ -174,23 +175,21 @@ luci-app-pkg-installer
 !luci-app-squishybird
 
 # ---------------------------------------------------------------
-# honk（daeuniverse eBPF 透明代理，src-link feed: daeuniverse + honk/src 源码）
-# 若这里报 MISS，先看 diy-part1.sh 的 honk 段是否拉到了 feed 与源码，
-# 以及 Makefile 里的 +vmlinux-btf 是否被替换成 +vmlinux-btf-builtin。
+# honk（daeuniverse eBPF 透明代理，src-link feed: honk_feed = kenzok8/openwrt-honk）
 #
-# fallback 形态（2026-12-13 起）：honk 本体**根本不进固件编译图**。
-#   · 固件里只留运行时前提：kmod-sched-bpf / kmod-veth / vmlinux-btf-builtin
-#     （内核 veth / cls_bpf / BTF，装包补不了，必须在固件里）
-#   · honk / luci-app-honk / v2ray-geo* 由 workflow 在「固件编完之后」单独
-#     make 成 apk，放进产物 offline/，刷机后装到 rootfs_data（189MB 空闲）
-#   所以这三类在这里写成 !（必须不存在），否则 make world 会去编 honk，
-#   编崩了整个镜像就没了 —— run 49003081826 就是这么废掉的。
+# 2026-12-13 起：honk + luci-app-honk（Doona 面板）+ v2ray-geo* 全部 =y 进固件。
+# 包本身是「预编译核心」形态（Build/Compile 空），构建时不碰 Rust。
+# 若这里报 MISS：先看 diy-part1.sh 的 honk 段是否拉到 feed
+# （honk-feed/honk/Makefile 与 honk-feed/luci-app-honk/Makefile 都要在）。
 # ---------------------------------------------------------------
-!honk
-!luci-app-honk
+honk
+luci-app-honk
+sqlite3-cli
+coreutils-stat
+ucode-mod-socket
+v2ray-geoip
+v2ray-geosite
 kmod-sched-bpf
 kmod-veth
-vmlinux-btf-builtin
-# 下面两个也是「编成 apk 不进固件」，所以要求固件里不存在
-!v2ray-geoip
-!v2ray-geosite
+kmod-sched-core
+kmod-nft-queue
