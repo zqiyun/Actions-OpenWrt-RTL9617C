@@ -687,18 +687,32 @@ jobs:
           exit 0
         fi
 
-        echo "::warning::host autotools 自检未通过（宏缺失或 autoreconf 无法展开 LT_INIT），强制重装 libtool/autoconf/automake"
-        rm -rf build_dir/host/libtool-* build_dir/host/autoconf-* build_dir/host/automake-*
+        echo "::warning::host autotools 自检未通过（宏缺失或 autoreconf 无法展开 LT_INIT），强制重装 host autotools"
+        rm -rf build_dir/host/libtool-* build_dir/host/autoconf-* build_dir/host/automake-* build_dir/host/m4-*
         rm -f staging_dir/host/stamp/.libtool_installed \
               staging_dir/host/stamp/.autoconf_installed \
-              staging_dir/host/stamp/.automake_installed
+              staging_dir/host/stamp/.automake_installed \
+              staging_dir/host/stamp/.m4_installed
         rm -f "$M4DIR"/libtool.m4 "$M4DIR"/lt*.m4
-        make tools/libtool/install tools/autoconf/install tools/automake/install -j"$(nproc)" V=s 2>&1 | tail -40
+        # 注意：`make tools/libtool/install` 这种单工具 install 目标在顶层**不存在**。
+        # toplevel.mk 只有 `%::` 转发，tools/Makefile 只生成 $(curdir)/install
+        # 与 $(curdir)/<name>/compile，所以 run 49097511267 报
+        #   make[1]: *** No rule to make target 'tools/libtool/install'
+        # 正确做法是走 `make tools/install`：未被清掉的工具靠 stamp 直接跳过，
+        # 只有上面刚 rm 掉的那几个会重编（约 3~6 分钟）。
+        if ! make tools/install -j"$(nproc)" V=s > /tmp/tools_reinstall.log 2>&1; then
+          echo "::warning::make tools/install 失败，末尾 40 行："
+          tail -40 /tmp/tools_reinstall.log || true
+        else
+          echo "✅ tools/install 完成（$(grep -c '^make\[' /tmp/tools_reinstall.log || true) 条 make 记录）"
+        fi
 
-        if macro_ok; then
-          echo "✅ 重装后 LT_INIT 宏可用"
+        if macro_ok && probe_lt_init; then
+          echo "✅ 重装后 host autotools 可用（宏在且 autoreconf 可展开 LT_INIT）"
         else
           echo "::error::重装后 LT_INIT 宏仍不可用，请改用 reuse_toolchain=false 重建工具链"
+          echo "--- /tmp/lt_probe.log 末尾 ---"
+          tail -30 /tmp/lt_probe.log 2>/dev/null || true
           exit 1
         fi
 
