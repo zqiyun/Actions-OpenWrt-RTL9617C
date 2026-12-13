@@ -292,6 +292,78 @@ if [ "$ADD_HONK" = "true" ]; then
   echo "   honk   版本: $(grep -m1 '^PKG_VERSION' "$HONK_FEED/honk/Makefile" | cut -d= -f2-)"
   echo "   doona  版本: $(grep -m1 '^PKG_VERSION' "$HONK_FEED/luci-app-honk/Makefile" | cut -d= -f2-)"
   echo "   核心归档: $(grep -m1 '^HONK_ASSET_AARCH64' "$HONK_FEED/honk/Makefile" | cut -d= -f2-)"
+
+  # ---- 固件内固化修补（2026-12-13，设备实测两个故障）----
+  # 1) 默认 UCI 是 honk.main.enabled='0'。init.d 的 boot() / start_service()
+  #    在 enabled=0 时直接 return，procd 显示 "active with no instances"，
+  #    LuCI 上就是「服务没起来」，其实从未尝试启动，日志一条都没有。
+  # 2) control.sh 的 module_available() 只认 modules.builtin 里带路径的
+  #    "/kernel/net/sched/sch_ingress.ko"；本内核把 SCH_INGRESS 编进内核（=y），
+  #    modules.builtin 写的是裸文件名 "sch_ingress.ko"，匹配不上 → 内置模块被
+  #    误判缺失，preflight 报「缺少内核模块 sch_ingress」直接失败。
+  # 本段在 feeds install 之前改 src-link 指向的源码，改动原样进固件；
+  # 不改 Makefile、不新增包文件，避免与上游结构脱节。
+  python3 - "$HONK_FEED" <<'PYEOF'
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+fail = False
+
+# (1) 出厂即启用
+cfg = root / "honk/files/honk.config"
+text = cfg.read_text(encoding="utf-8")
+new, n = re.subn(r"(option\s+enabled\s+)'0'", r"\1'1'", text, count=1)
+if n != 1:
+    print("::error::honk.config 里找不到 option enabled '0'")
+    fail = True
+else:
+    cfg.write_text(new, encoding="utf-8")
+
+# (2) modules.builtin 裸文件名也算「可用」
+cs = root / "honk/files/control.sh"
+text = cs.read_text(encoding="utf-8")
+old = r'''[ -r "$module_dir/modules.builtin" ] && grep -Eq "/${1}\.ko$|/${module_path}\.ko$" "$module_dir/modules.builtin" && return 0'''
+new = r'''[ -r "$module_dir/modules.builtin" ] && grep -Eq "(^|/)(${1}|${module_path})\.ko(\.(gz|xz|zst))?$" "$module_dir/modules.builtin" && return 0'''
+if old not in text:
+    print("::error::control.sh 里找不到 modules.builtin 判据，上游可能已改，需人工确认")
+    fail = True
+else:
+    cs.write_text(text.replace(old, new), encoding="utf-8")
+
+# (3) uci-defaults 兜底：重刷固件、honk 包被单独升级后都能自愈
+boot = root / "honk/files/90-honk-boot"
+text = boot.read_text(encoding="utf-8")
+if "honk-firmware-defaults v1" not in text:
+    anchor = "/etc/init.d/honk enable\n"
+    block = '''/etc/init.d/honk enable
+
+# ---- honk-firmware-defaults v1 ----
+# 出厂即启用：重刷固件时本脚本随新 rootfs 重新出现并执行一次，把保留下来的
+# 旧配置（enabled=0，或旧版段名 honk.config）纠正回来。包升级不动
+# /etc/config/honk，所以平时重启不会反复覆盖用户在面板里的开关。
+if ! uci -q get honk.main >/dev/null 2>&1; then
+	uci -q set honk.main=honk
+fi
+uci -q set honk.main.enabled='1'
+uci -q set honk.main.boot_enabled='1'
+uci -q commit honk
+
+# 内置模块判定自愈：本内核把 sch_ingress 编进内核，modules.builtin 写的是裸
+# 文件名，旧 control.sh 只认带路径的写法 → 误判缺失。固件里的副本已修好，
+# 这里只兜底 honk 包被单独升级覆盖的情况。
+if [ -f /usr/share/honk/control.sh ] && ! grep -qF '(^|/)' /usr/share/honk/control.sh 2>/dev/null; then
+\tsed -i '/^module_available() {$/a\\    [ -r "/lib/modules/$(uname -r)/modules.builtin" ] && grep -qxF "$1.ko" "/lib/modules/$(uname -r)/modules.builtin" && return 0' /usr/share/honk/control.sh
+fi
+'''
+    text = text.replace(anchor, block, 1)
+    boot.write_text(text, encoding="utf-8")
+
+if fail:
+    sys.exit(1)
+print("✅ honk 固件内固化修补完成：默认启用 + 内置模块判定 + uci-defaults 兜底")
+PYEOF
 fi
 
 # ---------------------------------------------------------
